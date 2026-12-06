@@ -26,6 +26,7 @@ from xpulse.config import (
     load_config,
     resolve_db_path,
     resolve_timezone_name,
+    timezone_choice,
     update_config,
 )
 from xpulse.csv_import import import_csv
@@ -160,8 +161,8 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument(
         "--min-posts",
         type=int,
-        default=3,
-        help="Minimum posts before an hour is called a best time.",
+        default=5,
+        help="Minimum posts before a day-and-hour cell is listed. Recommendations use hour and weekday.",
     )
     report.add_argument("--output", help="Directory for report.md, report.html, and report.json.")
     report.add_argument("--format", choices=("all", "md", "html", "json"), default="all")
@@ -195,7 +196,7 @@ def _parser() -> argparse.ArgumentParser:
     times = sub.add_parser("best-times", help="Show the hours and blocks that beat your median.")
     _add_common(times)
     times.add_argument("--days", type=int, default=90)
-    times.add_argument("--min-posts", type=int, default=3)
+    times.add_argument("--min-posts", type=int, default=5)
     times.add_argument("--json", action="store_true")
     times.set_defaults(func=cmd_best_times)
 
@@ -259,7 +260,12 @@ def cmd_login(args: argparse.Namespace) -> int:
     config = load_config()
     client_id = args.client_id or os.environ.get("XPULSE_CLIENT_ID") or config.get("client_id")
     if not client_id:
-        client_id = input("OAuth client id: ").strip()
+        try:
+            client_id = input("OAuth client id: ").strip()
+        except EOFError as exc:
+            raise AuthError(
+                "A client id is required. Set XPULSE_CLIENT_ID or pass --client-id."
+            ) from exc
     if not client_id:
         raise AuthError(
             "A client id is required. Create an app at https://developer.x.com and enable OAuth 2.0."
@@ -408,7 +414,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
     args.weekly = True
     args.days = 7
     args.evidence_days = 90
-    args.min_posts = 3
+    args.min_posts = 5
     args.user_id = None
     args.stdout = False
     args.db = None
@@ -528,6 +534,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
             tz=tz,
             current=current,
             baseline=baseline,
+            account_daily=store.account_daily(user_id),
+            user_id=user_id,
         )
     if args.json:
         print(render_json(comparison))
@@ -596,7 +604,19 @@ class _session:
         config = load_config()
         self.store = Store(resolve_db_path(config, getattr(args, "db", None)))
         user_id = _resolve_user(self.store, getattr(args, "user_id", None))
-        tz = load_timezone(resolve_timezone_name(config, getattr(args, "tz", None)))
+        name, source = timezone_choice(config, getattr(args, "tz", None))
+        if source == "system":
+            print(
+                f"Using the system timezone {name}. Run `xpulse config set timezone <name>` to choose one.",
+                file=sys.stderr,
+            )
+        elif source == "utc":
+            print(
+                "No timezone is configured and none was found on this system, so hours are in UTC. "
+                "Run `xpulse config set timezone <name>`.",
+                file=sys.stderr,
+            )
+        tz = load_timezone(name)
         return self.store, False, tz, user_id
 
     def __exit__(self, *exc) -> None:

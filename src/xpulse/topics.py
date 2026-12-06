@@ -10,9 +10,10 @@ from __future__ import annotations
 import re
 from collections import Counter
 
-HASHTAG_RE = re.compile(r"#([\w\u4e00-\u9fff]+)", re.UNICODE)
+_SCRIPT = r"\u3400-\u4dbf\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af"
+HASHTAG_RE = re.compile(rf"#([\w{_SCRIPT}]+)", re.UNICODE)
 WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9']{2,}")
-CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+CJK_RE = re.compile(rf"[{_SCRIPT}]+")
 URL_RE = re.compile(r"https?://\S+")
 MENTION_RE = re.compile(r"@[A-Za-z0-9_]{1,15}")
 
@@ -98,7 +99,13 @@ ENGLISH_STOP = {
     "https",
     "www",
     "com",
+    "count",
+    "week",
+    "stop",
 }
+
+# Particles that show up as tails of a character gram, not as a topic.
+_EDGE = set("的了是在和与或及把被对从到让还很但而也就都这那")
 
 CHINESE_STOP = {
     "的",
@@ -182,7 +189,17 @@ def extract_hashtags(text: str) -> list[str]:
 
 
 def _is_cjk(token: str) -> bool:
-    return bool(token) and all("\u4e00" <= char <= "\u9fff" for char in token)
+    return bool(token) and bool(CJK_RE.fullmatch(token))
+
+
+def _trim_edges(token: str) -> str:
+    start = 0
+    end = len(token)
+    while start < end and token[start] in _EDGE:
+        start += 1
+    while end > start and token[end - 1] in _EDGE:
+        end -= 1
+    return token[start:end]
 
 
 def _candidates(text: str) -> set[str]:
@@ -199,16 +216,17 @@ def _candidates(text: str) -> set[str]:
             continue
         # Keep a repeated sentence (or its opening) as one phrase, plus short
         # grams so a word that also appears inside other sentences can surface.
-        if 2 <= len(run) <= 18:
-            found.add(run)
-        elif len(run) > 18:
-            found.add(run[:12])
+        phrase = _trim_edges(run)
+        if 2 <= len(phrase) <= 18:
+            found.add(phrase)
+        elif len(phrase) > 18:
+            found.add(phrase[:12])
         for size in (2, 3, 4):
             if len(run) < size:
                 continue
             for index in range(0, len(run) - size + 1):
-                gram = run[index : index + size]
-                if gram not in CHINESE_STOP:
+                gram = _trim_edges(run[index : index + size])
+                if len(gram) >= 2 and gram not in CHINESE_STOP:
                     found.add(gram)
     return found
 

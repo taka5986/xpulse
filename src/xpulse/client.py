@@ -149,6 +149,16 @@ class XClient:
         max_posts: int = 3200,
         include_private: bool = True,
     ) -> TimelineResult:
+        """Page the timeline with public fields only.
+
+        ``include_private`` is accepted and ignored. Non-public and organic
+        metrics are limited to posts under 30 days old, and requesting them on
+        a whole timeline can return an empty page plus a next token. Sync asks
+        for those fields afterwards, by id, and only for recent posts.
+        ``max_results`` cannot be below 5, so a smaller ``--max-posts`` still
+        requests 5 and keeps only what was asked for.
+        """
+        del include_private
         if max_posts < 1:
             raise ApiError("--max-posts must be at least 1.")
         collected = []
@@ -157,16 +167,14 @@ class XClient:
         skipped = 0
         complete = False
         next_token = None
+        empty_pages = 0
         while True:
             if len(collected) >= max_posts:
-                complete = next_token is None
-                break
-            remaining = max_posts - len(collected)
-            if remaining < 5:
                 complete = False
                 break
+            remaining = max_posts - len(collected)
             params = {
-                "max_results": min(100, remaining),
+                "max_results": min(100, max(5, remaining)),
                 "exclude": "retweets",
                 "media.fields": MEDIA_FIELDS,
             }
@@ -179,7 +187,7 @@ class XClient:
             body = self._get_first_path(
                 [path.format(user_id=quote(str(user_id), safe="")) for path in self.timeline_paths],
                 params,
-                private=include_private and self.allow_private,
+                private=False,
             )
             data = body.get("data") or []
             includes = body.get("includes") or {}
@@ -188,7 +196,10 @@ class XClient:
                 newest = str(meta["newest_id"])
             if meta.get("oldest_id"):
                 oldest = str(meta["oldest_id"])
+            before = len(collected)
             for raw in data:
+                if len(collected) >= max_posts:
+                    break
                 try:
                     collected.append(
                         parse_tweet(
@@ -198,11 +209,20 @@ class XClient:
                 except (XPulseError, TypeError, ValueError, KeyError):
                     skipped += 1
             next_token = meta.get("next_token")
-            if not data or not next_token:
+            if not data and next_token:
+                empty_pages += 1
+                if empty_pages >= 20:
+                    complete = False
+                    break
+                continue
+            empty_pages = 0
+            truncated = len(collected) >= max_posts and (len(collected) - before) < len(data)
+            if truncated or (len(collected) >= max_posts and next_token):
+                complete = False
+                break
+            if not next_token:
                 complete = True
                 break
-        if not collected and next_token is None:
-            complete = True
         if newest is None and collected:
             newest = max(collected, key=lambda post: int(post.id) if post.id.isdigit() else 0).id
         if oldest is None and collected:
@@ -406,8 +426,13 @@ def _retry_delay(response: httpx.Response, attempt: int, now: float) -> float:
 
 
 def _invalid_field_request(response: httpx.Response) -> bool:
+    """True only when the tweet field list itself was rejected.
+
+    A 400 for a bad since_id or pagination token also says "invalid". Switching
+    profiles on that word hides the real error behind a second, unrelated one.
+    """
     text = response.text.lower()
-    return "tweet.fields" in text or "not valid" in text or "invalid" in text
+    return "tweet.fields" in text or "note_tweet" in text
 
 
 def _private_metrics_denied(response: httpx.Response) -> bool:

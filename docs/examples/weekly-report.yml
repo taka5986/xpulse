@@ -1,8 +1,12 @@
 name: xpulse weekly report
 
+# Keep this workflow on a private repository. The uploaded report contains post text,
+# and on a public repository any signed-in GitHub user can download Actions artifacts.
 # App-only bearer token. Organic and non-public metrics are not available this way.
 # Prefer launchd or cron on your own machine when you need user-context metrics,
 # because X rotates refresh tokens and this workflow cannot write the new token back.
+# actions/cache keeps the SQLite file, so since_id, follower snapshots, and the
+# previous period survive from one Monday to the next. A fresh runner would not.
 
 on:
   schedule:
@@ -17,6 +21,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Restore the local database
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/xpulse
+          key: xpulse-db-${{ github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            xpulse-db-${{ github.repository }}-
       - name: Install xpulse from this checkout
         run: python -m pip install .
       - name: Sync and write the weekly report

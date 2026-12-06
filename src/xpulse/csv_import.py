@@ -17,7 +17,7 @@ from xpulse.errors import XPulseError
 from xpulse.models import Account, Metric, Post
 from xpulse.parse import is_external_url
 from xpulse.store import Store
-from xpulse.timeutil import parse_datetime
+from xpulse.timeutil import parse_timestamp
 from xpulse.topics import extract_hashtags
 
 _ALIASES = {
@@ -28,13 +28,15 @@ _ALIASES = {
     "impressions": ["impressions", "impression count", "views", "impression"],
     "engagements": ["engagements", "engagement"],
     "likes": ["likes", "like count", "like"],
-    "reposts": ["retweets", "reposts", "shares", "repost count", "retweet count"],
+    "reposts": ["retweets", "reposts", "repost count", "retweet count"],
     "replies": ["replies", "reply count", "reply"],
     "quotes": ["quotes", "quote tweets", "quote posts"],
     "bookmarks": ["bookmarks", "bookmark count"],
     "url_clicks": ["url clicks", "url link clicks", "link clicks"],
     "profile_clicks": ["user profile clicks", "profile visits", "profile clicks"],
     "posts_published": ["tweets published", "posts published", "posts", "tweets"],
+    "new_follows": ["new follows", "new follow"],
+    "unfollows": ["unfollows", "unfollow"],
 }
 
 
@@ -59,28 +61,30 @@ def import_csv(
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    store.upsert_account(
-        Account(user_id=user_id, username=username, display_name=display_name),
-        updated_at=moment,
-    )
-    if activate:
-        store.set_meta("active_user_id", user_id)
-        if username:
-            store.set_meta("active_username", username)
-    if "post_id" not in columns and "permalink" not in columns:
-        if "time" not in columns:
-            raise XPulseError(
-                "This CSV has neither a post id nor a date column. "
-                "Export post activity or account daily analytics from X."
-            )
-        return _import_daily(store, rows, columns, user_id=user_id, tz=tz)
-    return _import_posts(store, rows, columns, user_id=user_id, tz=tz, captured_at=moment)
+    with store.transaction():
+        store.upsert_account(
+            Account(user_id=user_id, username=username, display_name=display_name),
+            updated_at=moment,
+        )
+        if activate:
+            store.set_meta("active_user_id", user_id)
+            if username:
+                store.set_meta("active_username", username)
+        if "post_id" not in columns and "permalink" not in columns:
+            if "time" not in columns:
+                raise XPulseError(
+                    "This CSV has neither a post id nor a date column. "
+                    "Export post activity or account daily analytics from X."
+                )
+            return _import_daily(store, rows, columns, user_id=user_id, tz=tz)
+        return _import_posts(store, rows, columns, user_id=user_id, tz=tz, captured_at=moment)
 
 
 def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: datetime) -> dict:
     imported = 0
     skipped = 0
     unchanged = 0
+    first_bad = None
     for row in rows:
         post_id = _cell(row, columns, "post_id")
         permalink = _cell(row, columns, "permalink")
@@ -88,15 +92,18 @@ def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: dateti
             post_id = _id_from_permalink(permalink)
         if not post_id:
             skipped += 1
+            first_bad = first_bad or permalink or "(row without a post id)"
             continue
         raw_time = _cell(row, columns, "time")
         if not raw_time:
             skipped += 1
+            first_bad = first_bad or "(missing date)"
             continue
         try:
-            created = parse_datetime(raw_time, tz=tz)
+            created, precision = parse_timestamp(raw_time, tz=tz)
         except XPulseError:
             skipped += 1
+            first_bad = first_bad or raw_time
             continue
         text = _cell(row, columns, "text") or ""
         urls = [
@@ -116,6 +123,8 @@ def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: dateti
             or (f"https://x.com/i/web/status/{post_id}" if post_id.isdigit() else None),
             source="csv",
             is_retweet=text.startswith("RT @"),
+            time_precision=precision,
+            new_follows=_number(_cell(row, columns, "new_follows")),
             metrics=Metric(
                 captured_at=captured_at,
                 impressions=_number(_cell(row, columns, "impressions")),
@@ -137,6 +146,9 @@ def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: dateti
             imported += 1
         else:
             unchanged += 1
+    _require_some_rows(
+        kind="posts", imported=imported, unchanged=unchanged, skipped=skipped, sample=first_bad
+    )
     return {
         "kind": "posts",
         "imported": imported,
@@ -149,15 +161,18 @@ def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: dateti
 def _import_daily(store, rows, columns, *, user_id: str, tz) -> dict:
     imported = 0
     skipped = 0
+    first_bad = None
     for row in rows:
         raw_time = _cell(row, columns, "time")
         if not raw_time:
             skipped += 1
+            first_bad = first_bad or "(missing date)"
             continue
         try:
-            created = parse_datetime(raw_time, tz=tz)
+            created, _precision = parse_timestamp(raw_time, tz=tz)
         except XPulseError:
             skipped += 1
+            first_bad = first_bad or raw_time
             continue
         day = (
             created.astimezone(tz).date().isoformat()
@@ -173,9 +188,14 @@ def _import_daily(store, rows, columns, *, user_id: str, tz) -> dict:
             reposts=_number(_cell(row, columns, "reposts")),
             replies=_number(_cell(row, columns, "replies")),
             posts_published=_number(_cell(row, columns, "posts_published")),
+            new_follows=_number(_cell(row, columns, "new_follows")),
+            unfollows=_number(_cell(row, columns, "unfollows")),
             source="csv",
         )
         imported += 1
+    _require_some_rows(
+        kind="daily rows", imported=imported, unchanged=0, skipped=skipped, sample=first_bad
+    )
     return {
         "kind": "daily",
         "imported": imported,
@@ -185,6 +205,21 @@ def _import_daily(store, rows, columns, *, user_id: str, tz) -> dict:
     }
 
 
+def _require_some_rows(
+    *, kind: str, imported: int, unchanged: int, skipped: int, sample: str | None
+) -> None:
+    if imported or unchanged:
+        return
+    if skipped == 0:
+        raise XPulseError(f"Imported 0 {kind}. The file had no data rows.")
+    shown = sample if sample else "(no value)"
+    raise XPulseError(
+        f"Imported 0 {kind}. All {skipped} rows were skipped. "
+        f"First unparseable value: {shown!r}. "
+        "X analytics exports use dates like Wed, Dec 03, 2025."
+    )
+
+
 def _read_rows(path: Path) -> tuple[list[dict], list[str]]:
     raw = path.read_text(encoding="utf-8-sig")
     sample = raw[:4096]
@@ -192,17 +227,18 @@ def _read_rows(path: Path) -> tuple[list[dict], list[str]]:
         dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
     except csv.Error:
         dialect = csv.excel
-    reader = csv.DictReader(raw.splitlines(), dialect=dialect)
-    if not reader.fieldnames:
-        raise XPulseError(f"{path} is missing a header row.")
-    headers = [header for header in reader.fieldnames if header]
-    rows = []
-    for row in reader:
-        if row is None:
-            continue
-        if not any((value or "").strip() for value in row.values()):
-            continue
-        rows.append(row)
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle, dialect=dialect)
+        if not reader.fieldnames:
+            raise XPulseError(f"{path} is missing a header row.")
+        headers = [header for header in reader.fieldnames if header]
+        rows = []
+        for row in reader:
+            if row is None:
+                continue
+            if not any((value or "").strip() for value in row.values() if value is not None):
+                continue
+            rows.append(row)
     return rows, headers
 
 
@@ -237,6 +273,10 @@ def _number(value: str) -> int | None:
     if not text or text.lower() in {"n/a", "na", "-", "null"}:
         return None
     text = text.replace(",", "").replace("%", "").replace(" ", "")
+    suffix = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)([km])", text.lower())
+    if suffix:
+        scale = 1_000 if suffix.group(2) == "k" else 1_000_000
+        return int(float(suffix.group(1)) * scale)
     try:
         return int(float(text))
     except ValueError:

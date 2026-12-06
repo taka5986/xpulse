@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import threading
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from xpulse.auth import (
     exchange_code,
     generate_pkce,
     pkce_challenge,
+    run_login,
     store_token_response,
     wait_for_callback,
 )
@@ -62,7 +64,7 @@ def test_redirect_must_be_loopback():
         assert_loopback("http://127.0.0.1/callback")
 
 
-def test_callback_returns_the_code_and_rejects_a_bad_state():
+def test_callback_ignores_a_bad_state_and_returns_the_code():
     port = _free_port()
     uri = f"http://127.0.0.1:{port}/callback"
     box: dict[str, str] = {}
@@ -78,19 +80,17 @@ def test_callback_returns_the_code_and_rejects_a_bad_state():
     _wait_for_port(port)
     bad = httpx.get(uri, params={"code": "nope", "state": "wrong"}, timeout=2)
     assert bad.status_code == 400
-    thread.join(timeout=5)
-    assert "state" in box.get("error", "")
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    _wait_for_port(port)
-    good = httpx.get(f"http://127.0.0.1:{port}/favicon.ico", timeout=2, follow_redirects=False)
-    assert good.status_code == 404
+    assert "still waiting" in bad.text
+    assert thread.is_alive()
+    stray = httpx.get(f"http://127.0.0.1:{port}/favicon.ico", timeout=2, follow_redirects=False)
+    assert stray.status_code == 404
+    assert thread.is_alive()
     ok = httpx.get(uri, params={"code": "auth-code-fixture", "state": "good-state"}, timeout=2)
     assert ok.status_code == 200
     assert "auth-code-fixture" not in ok.text
     thread.join(timeout=5)
     assert box["code"] == "auth-code-fixture"
+    assert "error" not in box
 
 
 def test_exchange_code_posts_the_verifier_and_stores_a_private_file():
@@ -143,6 +143,62 @@ def test_config_refuses_to_store_a_token():
     assert main(["config", "set", "access_token", "nope"]) == 1
     assert main(["config", "set", "timezone", "Asia/Shanghai"]) == 0
     assert main(["config", "set", "redirect_uri", "https://example.com/callback"]) == 1
+
+
+def test_run_login_exchanges_the_callback_code(monkeypatch):
+    port = _free_port()
+    uri = f"http://127.0.0.1:{port}/callback"
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = request.content.decode()
+        return httpx.Response(
+            200,
+            json={
+                "token_type": "bearer",
+                "access_token": "access-fixture",
+                "refresh_token": "refresh-fixture",
+                "expires_in": 7200,
+            },
+        )
+
+    def opener(url: str) -> None:
+        query = parse_qs(urlparse(url).query)
+        assert query["code_challenge_method"] == ["S256"]
+        assert "tweet.write" not in query["scope"][0]
+
+        def hit():
+            _wait_for_port(port)
+            response = httpx.get(
+                uri, params={"code": "auth-code-fixture", "state": query["state"][0]}, timeout=2
+            )
+            assert response.status_code == 200
+
+        threading.Thread(target=hit).start()
+
+    body = run_login(
+        client_id="client-fixture",
+        redirect_uri=uri,
+        no_browser=False,
+        opener=opener,
+        console=lambda *_args, **_kwargs: None,
+        transport=httpx.MockTransport(handler),
+        timeout=5,
+    )
+    assert body["access_token"] == "access-fixture"
+    assert "code_verifier" in seen["body"]
+    assert "auth-code-fixture" in seen["body"]
+
+
+def test_login_without_a_client_id_does_not_traceback_on_eof(monkeypatch, capsys):
+    monkeypatch.delenv("XPULSE_CLIENT_ID", raising=False)
+
+    def _eof(_prompt):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", _eof)
+    assert main(["auth", "login"]) == 1
+    assert "XPULSE_CLIENT_ID" in capsys.readouterr().err
 
 
 def test_redact_strips_bearer_and_assigned_secrets():

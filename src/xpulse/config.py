@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from xpulse.errors import XPulseError
 from xpulse.timeutil import load_timezone
@@ -74,14 +75,50 @@ def update_config(**changes: str) -> dict:
     return data
 
 
-def resolve_timezone_name(config: dict | None = None, override: str | None = None) -> str:
+def system_timezone_name() -> str | None:
+    """IANA name from TZ, or from the /etc/localtime symlink. None when unknown."""
+    raw = os.environ.get("TZ")
+    if raw and _valid_zone(raw):
+        return raw
+    try:
+        target = os.readlink("/etc/localtime")
+    except OSError:
+        return None
+    marker = "zoneinfo/"
+    if marker not in target:
+        return None
+    name = target.split(marker, 1)[1]
+    return name if _valid_zone(name) else None
+
+
+def _valid_zone(name: str) -> bool:
+    try:
+        ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        return False
+    return True
+
+
+def timezone_choice(config: dict | None = None, override: str | None = None) -> tuple[str, str]:
+    """Return (name, source). source is flag, env, config, system, or utc."""
     if override:
-        return override
+        return override, "flag"
     env = os.environ.get("XPULSE_TIMEZONE")
     if env:
-        return env
+        return env, "env"
     config = load_config() if config is None else config
-    return str(config.get("timezone") or "UTC")
+    configured = config.get("timezone")
+    if configured:
+        return str(configured), "config"
+    system = system_timezone_name()
+    if system:
+        return system, "system"
+    return "UTC", "utc"
+
+
+def resolve_timezone_name(config: dict | None = None, override: str | None = None) -> str:
+    name, _source = timezone_choice(config, override)
+    return name
 
 
 def resolve_db_path(config: dict | None = None, override: str | None = None) -> Path:

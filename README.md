@@ -6,10 +6,10 @@ xpulse reads **your own** posts through the official X API v2, or from X's offic
 
 The tool is read-only. It requests `tweet.read`, `users.read`, and `offline.access`. It does not post, like, repost, reply, follow, or bookmark.
 
-The GitHub default branch is still `main` (the original one-line readme). This tool lives on `master`:
+The GitHub default branch is `master`:
 
 ```bash
-git clone -b master https://github.com/taka5986/xpulse
+git clone https://github.com/taka5986/xpulse
 ```
 
 ## Install
@@ -60,7 +60,7 @@ Create a project and an app in the [X developer console](https://developer.x.com
 
 1. Turn on OAuth 2.0.
 2. Choose a public client (native app, PKCE, no secret) or a confidential client (you will set `XPULSE_CLIENT_SECRET`).
-3. Set the callback URL to `http://127.0.0.1:8737/callback`. The port is required. The host must be loopback.
+3. Set the callback URL to `http://127.0.0.1:8737/callback`. The port is required. Use `127.0.0.1`, not `localhost`: a browser can resolve `localhost` to `::1`, and the listener binds `127.0.0.1` unless the URI itself is `::1`.
 4. Set the app permission to Read.
 5. Copy the client ID.
 
@@ -128,7 +128,7 @@ xpulse sync
 
 Sync loads your user from `/2/users/me` (or `/2/users/by/username/:username` for a bearer token), writes a follower snapshot, then pages `GET /2/users/:id/tweets`. Quotes, replies, and self-threads are kept. Plain reposts are excluded. Long text is read from `note_tweet` (or `note_post` if the API rejects the older field names). If `/tweets` returns 404, the client retries `/posts`.
 
-Public metrics requested: impressions, likes, reposts (`repost_count` or `retweet_count`), replies, quotes, bookmarks. With a user token, xpulse also requests `non_public_metrics` and `organic_metrics` (impressions, link clicks, profile clicks). If the API refuses those fields, the client retries once with public fields only and keeps going.
+Public metrics requested on the timeline: impressions, likes, reposts (`repost_count` or `retweet_count`), replies, quotes, bookmarks. Private fields (`non_public_metrics`, `organic_metrics`) are not requested on the timeline. A second lookup, by post id, asks for them only for your own posts from the last 30 days. If the API refuses those fields, that lookup retries once with public fields only.
 
 The timeline cursor (`since_id`) advances only after the last page. `--max-posts` (default 3200, which is also the API cap) stops early without moving the cursor, so the next run can cover the gap. Pass `--full` to walk the timeline again from the newest posts. Posts from the last `--refresh-days` (default 30) are looked up again so impressions can move; each lookup adds a metric snapshot. Decay curves need those repeated snapshots.
 
@@ -144,7 +144,9 @@ If you do not have API access, export post analytics or account daily analytics 
 xpulse import-csv ~/Downloads/post-analytics.csv --timezone Asia/Shanghai
 ```
 
-Post rows need a tweet/post id or a permalink containing `/status/<id>`, plus a time. Daily account rows need a date and no post id. Headers can say Tweet or Post, in any case, with spaces or underscores. Component counts (likes, reposts, replies, quotes, bookmarks) are what xpulse calls engagements. The export's broader engagements column, which also includes clicks, is kept only when that breakdown is absent. Re-importing the same numbers does not add a duplicate snapshot.
+Post rows need a tweet/post id or a permalink containing `/status/<id>`, plus a time. Daily account rows need a date and no post id. Headers can say Tweet or Post, in any case, with spaces or underscores. Official exports use dates like `Wed, Dec 03, 2025`. A date with no clock time is stored as date-only: it counts for the day of week, and it is left out of hour and time-of-day stats. Re-importing a date-only row does not replace a timestamp that already came from the API, and it does not change `source` from `api` to `csv`. If every row is skipped, the command exits with an error and shows the first value it could not parse.
+
+Component counts (likes, reposts, replies, quotes, bookmarks) are what xpulse calls engagements. The export's broader engagements column, which also includes clicks, is kept only when that breakdown is absent. `Share` is not treated as a repost. `New follows` on a post and `New follows` / `Unfollows` on a daily row are stored. Counts like `1.2K` are accepted. Re-importing the same numbers does not add a duplicate snapshot.
 
 ## Reports
 
@@ -161,7 +163,7 @@ Each run writes three files:
 - `report.html` — one file, no remote JavaScript, CSS, or fonts. Heatmap, bars, and line charts are HTML and SVG. The UI is English. Post text is left as written, including Chinese.
 - `report.json` — the same numbers, for your own scripts
 
-Patterns are medians, so a couple of viral posts do not define your "best hour". An hour is listed only after `--min-posts` samples (default 3). Recommendations need a larger sample (formats at least 8 posts, topics at least 4, time-of-day blocks at least 8) and a lift of roughly 15%.
+Patterns are medians, so a couple of viral posts do not define your "best hour". Posts younger than 48 hours stay in the period totals and are left out of timing, format, topic, and outlier patterns, because impressions are still arriving. A day-and-hour cell is listed only after `--min-posts` samples (default 5) and is labeled exploratory. Recommendations prefer hour-of-day and day-of-week, which have more posts behind each number, and a seeded check that the median stays ahead in most resamples. Formats need at least 8 posts, topics at least 4, and a lift of roughly 15%.
 
 ```bash
 xpulse top --metric impressions --days 90 --limit 10
@@ -178,10 +180,10 @@ xpulse compare --period 2026-01-01:2026-01-07 --baseline 2025-12-01:2025-12-07
 
 - **Engagements** are likes + reposts + replies + quotes + bookmarks.
 - **Engagement rate** is engagements / impressions. It is empty when impressions are missing or zero.
-- **Impressions per 1,000 followers** uses the latest follower snapshot at or before the post. The report uses this as the score when at least half of the scored posts have a snapshot. Otherwise it scores raw impressions.
-- **Timing** uses your timezone (`--tz`, else `XPULSE_TIMEZONE`, else config, else UTC). The heatmap and best-hour list are original posts only. Replies stay in the totals and the top-post list, because their reach depends on the post you answered.
+- **Impressions per 1,000 followers** uses the latest follower snapshot at or before the post. Posts from before the first snapshot reuse that earliest count and are marked approximate. When the daily CSV has New follows and Unfollows, earlier days are reconstructed backward from that snapshot and marked approximate too. The report uses this score when at least half of the scored posts have a count. Otherwise it scores raw impressions. The basis, and how many counts are approximate, is written in the report.
+- **Timing** uses your timezone (`--tz`, else `XPULSE_TIMEZONE`, else config, else the system zone, else UTC with a warning). The heatmap uses original posts that have a clock time and are at least 48 hours old. Date-only rows still count toward the day of week. Replies stay in the totals and the top-post list, because their reach depends on the post you answered.
 - **Formats** can overlap: reply, quote, thread, video, image, link, long post, text. A thread row counts the opening post, not each later part. A link is an external URL. Links on x.com, twitter.com, and t.co do not count. Long means note text or more than 280 Unicode code points.
-- **Topics** are hashtags plus repeated English words and Chinese phrases (character n-grams, collapsed when they are windows of the same sentence). No extra segmentation package.
+- **Topics** are hashtags plus repeated English words and phrases in Chinese, Japanese kana, Korean, and CJK Extension A (character n-grams, with edge particles trimmed, collapsed when they are windows of the same sentence). No extra segmentation package.
 - **Outliers** use a robust z-score on log impressions when there are at least 12 scored posts.
 - **Follower attribution** splits the change between two snapshots across the posts in that interval, by impression share. It is a timing clue, not proof that a post caused the follow.
 - **Decay** is the median share of a post's highest observed impressions reached by 1, 3, 6, 12, 24, 48, 72, and 168 hours. It appears when posts have two or more impression snapshots.
@@ -197,7 +199,7 @@ export XPULSE_LLM_MODEL="grok-3"
 xpulse report --weekly --llm
 ```
 
-`OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` are the fallbacks. The default base URL is `https://api.openai.com/v1` and the default model is `gpt-4o-mini`. The prompt forbids invented metrics and engagement manipulation. A failure is stored on the report as `llm.error` and the files are still written. The key is not written into the report.
+`OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` are the fallbacks. The default base URL is `https://api.openai.com/v1` and the default model is `gpt-4o-mini`. Before anything is sent, xpulse prints the host, the model, and which environment variable supplied the key. It does not print the key. Returned labels are applied to topic rows and top posts whose text matches a keyword. The prompt forbids invented metrics and engagement manipulation. A failure is stored on the report as `llm.error` and the files are still written.
 
 ## Schedule a weekly run
 
@@ -207,9 +209,9 @@ xpulse cron
 
 That prints a cron line, a launchd plist, and a GitHub Actions workflow. The same text is in `docs/examples/`.
 
-Local cron or launchd is the path that works with user login, because the refresh token can be saved after X rotates it. The example sources `~/.config/xpulse/cron.env` (mode `0600`, empty keys in the sample).
+Local cron or launchd is the path that works with user login, because the refresh token can be saved after X rotates it. The example uses `set -a; . ~/.config/xpulse/cron.env; set +a` so the variables are exported, and the sample file itself uses `export`. Keep that file mode `0600`. The sample keys are empty.
 
-GitHub Actions in `docs/examples/weekly-report.yml` is for an app-only bearer token in repository secrets (`XPULSE_BEARER_TOKEN`, `XPULSE_USERNAME`, plus `XPULSE_TIMEZONE`). It installs xpulse from the checkout and uploads `report/`. A hosted runner cannot store a rotated user refresh token by itself.
+GitHub Actions in `docs/examples/weekly-report.yml` is for an app-only bearer token in repository secrets (`XPULSE_BEARER_TOKEN`, `XPULSE_USERNAME`, plus `XPULSE_TIMEZONE`). Keep that workflow on a private repository: the artifact contains post text, and on a public repository any signed-in GitHub user can download it. The workflow caches `~/.local/share/xpulse` so the database, `since_id`, and follower snapshots survive between Mondays. A hosted runner cannot store a rotated user refresh token by itself.
 
 Continuous integration for this repository is `.github/workflows/ci.yml`. It runs on `master` (and on pull requests) with Python 3.11 and 3.12: ruff, pytest, and `xpulse demo`. It does not need API secrets.
 
@@ -250,10 +252,10 @@ xpulse 是给 X 创作者用的本地分析工具。它回答的问题是：哪�
 
 数据只来自官方渠道：X API v2，或 X 官方导出的分析 CSV。程序只读，申请的权限是 `tweet.read users.read offline.access`。它不会发帖、点赞、转发、回复、关注或收藏。
 
-GitHub 的默认分支仍然是 `main`，上面只有最初的一行说明。完整程序在 `master` 分支：
+GitHub 的默认分支是 `master`：
 
 ```bash
-git clone -b master https://github.com/taka5986/xpulse
+git clone https://github.com/taka5986/xpulse
 ```
 
 报告界面是英文。帖子原文按原样保留，中文不会被翻译或改写。
@@ -326,7 +328,7 @@ HTML 文件可以离线打开。热力图、条形和折线都画在文件里面
 
 1. 打开 OAuth 2.0。
 2. 应用类型二选一。公开客户端（Native App，使用 PKCE，没有 client secret）最省事。机密客户端需要再设置 `XPULSE_CLIENT_SECRET`。
-3. Callback URL / Redirect URI 填 `http://127.0.0.1:8737/callback`。必须是本机地址，而且必须带端口。
+3. Callback URL / Redirect URI 填 `http://127.0.0.1:8737/callback`。必须是本机地址，而且必须带端口。请写 `127.0.0.1`，不要写 `localhost`：浏览器可能把 `localhost` 解析成 `::1`，而监听默认绑在 `127.0.0.1`。
 4. 权限选 Read（只读）。
 5. 复制 Client ID。
 
@@ -388,7 +390,7 @@ xpulse sync
 
 同步会读取你的账号（用户令牌走 `/2/users/me`，Bearer 走 `/2/users/by/username/:username`），记一次关注者快照，然后翻页拉取 `GET /2/users/:id/tweets`。回复、引用、自己的串帖都会留下。纯转发默认排除。长文从 `note_tweet` 读取；如果接口不再接受旧字段名，客户端会改用 `note_post` 和 `/posts` 路径再试一次。
 
-公开指标包括曝光、点赞、转发（`repost_count` 或 `retweet_count`）、回复、引用、书签。用户令牌还会请求 `non_public_metrics` 和 `organic_metrics`（曝光、链接点击、主页点击）。接口拒绝这些私有字段时，客户端去掉它们再请求一次，公开指标照常保存。
+时间线只请求公开指标：曝光、点赞、转发（`repost_count` 或 `retweet_count`）、回复、引用、书签。`non_public_metrics` 和 `organic_metrics` 不放在时间线请求里。第二次按帖子 id 查询时，只对你自己最近 30 天的帖子请求这些私有字段。接口拒绝时，那一次查询去掉私有字段再试一次。
 
 增量游标 `since_id` 只在翻页全部完成时前移。`--max-posts` 默认 3200，这也是接口本身的上限。提前停下时游标不动，下次可以补上缺口。`--full` 会从最新帖重新走一遍时间线。最近 `--refresh-days`（默认 30）天的帖会再查一次，好让曝光数字更新；每次查询多存一张指标快照。衰减曲线需要同一条帖子的多次快照。
 
@@ -406,7 +408,9 @@ xpulse sync
 xpulse import-csv ~/Downloads/post-analytics.csv --timezone Asia/Shanghai
 ```
 
-帖子表需要帖子 id，或带 `/status/数字` 的链接，再加上时间。账号按日表需要日期，且没有帖子 id。表头可以是 Tweet 或 Post，大小写不限，空格和下划线都可以。互动数优先用点赞、转发、回复、引用、书签相加。导出文件里那个更宽的 engagements 列通常还包含点击，只有在没有分项时才拿来用。同一组数字再导入一次，不会多写一张快照。
+帖子表需要帖子 id，或带 `/status/数字` 的链接，再加上时间。账号按日表需要日期，且没有帖子 id。表头可以是 Tweet 或 Post，大小写不限，空格和下划线都可以。官方导出的日期形如 `Wed, Dec 03, 2025`。只有日期、没有钟点的行记为 date-only：会计入星期几，不会计入小时和时段。用这种行再次导入时，不会覆盖 API 已经记下的具体时间，也不会把 `source` 从 `api` 改成 `csv`。如果每一行都被跳过，命令会报错，并给出第一个无法解析的值。
+
+互动数优先用点赞、转发、回复、引用、书签相加。导出文件里那个更宽的 engagements 列通常还包含点击，只有在没有分项时才拿来用。`Share` 不当成转发。帖子上的 `New follows`，以及按日表里的 `New follows` / `Unfollows`，都会保存。`1.2K` 这种写法可以识别。同一组数字再导入一次，不会多写一张快照。
 
 ### 报告和其他命令
 
@@ -419,7 +423,7 @@ xpulse report --output ~/xpulse-reports/latest --stdout
 
 每次写出三份文件：`report.md`、`report.html`、`report.json`。
 
-规律用中位数，避免几条爆款决定“最佳小时”。一个小时至少要有 `--min-posts` 条（默认 3）才会被叫做最佳时段。建议还要求更大的样本：形式至少 8 条，话题至少 4 条，时段块至少 8 条，而且相对其余帖子大约高出或低出 15%。
+规律用中位数，避免几条爆款决定“最佳小时”。不满 48 小时的帖子仍计入本期总量，但不进入时段、形式、话题和异常值，因为曝光还在增长。某个“星期几 × 小时”的格子至少要有 `--min-posts` 条（默认 5）才会列出来，并标明这是探索性的小样本。建议优先看“一天中的小时”和“星期几”。形式至少 8 条，话题至少 4 条，相对其余帖子大约高出或低出 15%。
 
 ```bash
 xpulse top --metric impressions --days 90 --limit 10
@@ -436,10 +440,10 @@ xpulse compare --period 2026-01-01:2026-01-07 --baseline 2025-12-01:2025-12-07
 
 - 互动 = 点赞 + 转发 + 回复 + 引用 + 书签。
 - 互动率 = 互动 / 曝光。曝光缺失或为 0 时，互动率留空。
-- 每 1000 关注者曝光 = 曝光 / 发帖时（或之前最近一次）的关注者数 × 1000。至少一半帖子有关注者快照时，报告用这个数给时段和形式打分，否则用原始曝光。
-- 时间按你的时区计算（`--tz`，否则 `XPULSE_TIMEZONE`，否则配置，否则 UTC）。热力图和最佳小时只看原创帖。回复仍计入总量和热帖列表。
+- 每 1000 关注者曝光 = 曝光 / 发帖时（或之前最近一次）的关注者数 × 1000。第一次快照之前的帖子会借用最早的那次计数，并标成近似。按日 CSV 里有 New follows 和 Unfollows 时，会从那次快照往回推算更早的天数，同样标成近似。至少一半计分帖子有关注者数时，报告用这个分数，否则用原始曝光。报告会写明依据，以及有多少计数是近似的。
+- 时间按你的时区计算（`--tz`，否则 `XPULSE_TIMEZONE`，否则配置，否则系统时区，再否则 UTC 并给出警告）。热力图只用有钟点、且已满 48 小时的原创帖。只有日期的行仍计入星期几。回复仍计入总量和热帖列表。
 - 形式可以叠加：回复、引用、串帖、视频、图片、外链、长文、纯文字。串帖只统计开头那一条。x.com、twitter.com、t.co 上的链接不算外链。长文指 note 正文，或超过 280 个 Unicode 码位。
-- 话题来自话题标签、重复的英文词，以及中文短语（字 n-gram，同一句话里的滑动窗口会合并）。不需要额外的分词库。
+- 话题来自话题标签、重复的英文词，以及中文、日文假名、韩文和 CJK 扩展 A 的短语（字 n-gram，会去掉边上的虚词，同一句话里的滑动窗口会合并）。不需要额外的分词库。
 - 异常值在至少 12 条有分数的帖子上，对曝光的对数做稳健 z 分数。
 - 关注者归因把两次快照之间的涨跌，按曝光占比分到这段时间发出的帖子上。这只说明时间上挨在一起，不能证明是某条帖子带来的关注。
 - 衰减曲线是：到 1、3、6、12、24、48、72、168 小时时，曝光达到该帖已观察到的最高曝光的比例（取中位数）。同一条帖子至少要有两次曝光记录。
@@ -455,7 +459,7 @@ export XPULSE_LLM_MODEL="grok-3"
 xpulse report --weekly --llm
 ```
 
-也认 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`。不设置地址时默认 `https://api.openai.com/v1`，不设置模型时默认 `gpt-4o-mini`。提示词要求模型不得编造指标，也不得建议刷量、互关或自动点赞。调用失败时，报告里的 `llm.error` 会记下原因，Markdown、HTML、JSON 仍然会写出。
+也认 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL`。不设置地址时默认 `https://api.openai.com/v1`，不设置模型时默认 `gpt-4o-mini`。真正发送之前，程序会在终端打印主机名、模型，以及密钥来自哪个环境变量，但不会打印密钥本身。返回的标签会写到话题行和正文里带有对应关键词的热帖上。提示词要求模型不得编造指标，也不得建议刷量、互关或自动点赞。调用失败时，报告里的 `llm.error` 会记下原因，Markdown、HTML、JSON 仍然会写出。
 
 ### 每周自动跑
 
@@ -465,9 +469,9 @@ xpulse cron
 
 会打印 cron、macOS launchd 和 GitHub Actions 三份例子，文件也在 `docs/examples/`。
 
-用户登录适合放在你自己的电脑上（cron 或 launchd），因为 refresh token 轮换后要能写回本地。例子会读取 `~/.config/xpulse/cron.env`，请把权限设成 `0600`。仓库里的例子是空的键名，不要把填好的文件提交上去。
+用户登录适合放在你自己的电脑上（cron 或 launchd），因为 refresh token 轮换后要能写回本地。例子用 `set -a; . ~/.config/xpulse/cron.env; set +a` 把变量导出，样例文件里的键也带 `export`。请把这份文件的权限设成 `0600`。仓库里的例子是空的键名，不要把填好的文件提交上去。
 
-`docs/examples/weekly-report.yml` 适合只有 Bearer 的情况。把 `XPULSE_BEARER_TOKEN`、`XPULSE_USERNAME`、`XPULSE_TIMEZONE` 放进仓库 Secrets。工作流从当前检出安装 xpulse，再上传 `report/`。不要把用户 refresh token 放进托管的 GitHub Actions，除非你另外有地方保存轮换后的新令牌。
+`docs/examples/weekly-report.yml` 适合只有 Bearer 的情况。把 `XPULSE_BEARER_TOKEN`、`XPULSE_USERNAME`、`XPULSE_TIMEZONE` 放进仓库 Secrets。请把这个工作流放在私有仓库：产物里有帖子原文，公开仓库的产物任何已登录的 GitHub 用户都能下载。工作流会缓存 `~/.local/share/xpulse`，这样数据库、`since_id` 和关注者快照能留到下一周。不要把用户 refresh token 放进托管的 GitHub Actions，除非你另外有地方保存轮换后的新令牌。
 
 本仓库自己的 CI 是 `.github/workflows/ci.yml`，在 `master` 上用 Python 3.11 和 3.12 跑 ruff、pytest 和 `xpulse demo`，不需要 API 密钥。
 

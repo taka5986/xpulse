@@ -57,66 +57,90 @@ def sync_account(
                     "pass --username. For user login, run `xpulse auth login`."
                 ) from exc
             raise
-    store.upsert_account(account, updated_at=moment)
-    store.set_meta("active_user_id", account.user_id)
-    if account.username:
-        store.set_meta("active_username", account.username)
-    followers = _snapshot_followers(store, account.user_id, metrics, moment)
+    warnings: list[str] = []
     state = store.get_sync_state(account.user_id)
     since_id = None if full else state.since_id
+    # Public fields only. Private metrics on a long timeline can come back
+    # as an empty page that still has a next token.
     timeline = client.user_posts(
         account.user_id,
         since_id=since_id,
         max_posts=max_posts,
-        include_private=include_private,
+        include_private=False,
     )
-    for post in timeline.posts:
-        if post.metrics is not None:
-            post.metrics.captured_at = moment
-        store.upsert_post(post)
-    warnings: list[str] = []
-    cursor_advanced = False
-    saved_since = since_id
-    if timeline.complete and timeline.newest_id:
-        saved_since = timeline.newest_id
-        cursor_advanced = saved_since != since_id
-    elif not timeline.complete:
-        warnings.append(
-            f"Stopped after {len(timeline.posts)} posts while more pages remain. "
-            "The incremental cursor was not moved. Re-run with a higher --max-posts "
-            "to finish this backlog."
-        )
-    if timeline.skipped:
-        warnings.append(f"Skipped {timeline.skipped} posts that could not be parsed.")
-    store.set_sync_state(
-        SyncState(user_id=account.user_id, since_id=saved_since, last_sync_at=moment)
-    )
-
-    fresh_ids = {post.id for post in timeline.posts}
-    cutoff = moment - timedelta(days=refresh_days)
-    refresh_ids = [
-        post_id
-        for post_id in store.post_ids_created_since(account.user_id, cutoff)
-        if post_id not in fresh_ids
-    ]
-    refreshed = 0
-    if refresh_ids:
-        looked_up = client.lookup_posts(
-            refresh_ids,
-            user_id=account.user_id,
-            include_private=include_private,
-        )
-        for post in looked_up:
+    with store.transaction():
+        store.upsert_account(account, updated_at=moment)
+        store.set_meta("active_user_id", account.user_id)
+        if account.username:
+            store.set_meta("active_username", account.username)
+        followers = _snapshot_followers(store, account.user_id, metrics, moment)
+        for post in timeline.posts:
             if post.metrics is not None:
                 post.metrics.captured_at = moment
-            if post.user_id != account.user_id:
-                post.user_id = account.user_id
             store.upsert_post(post)
-            refreshed += 1
-        missing = len(refresh_ids) - refreshed
-        if missing > 0:
-            warnings.append(f"{missing} recent posts were not returned (deleted or unavailable).")
-    if include_private and not client.allow_private:
+        cursor_advanced = False
+        saved_since = since_id
+        if timeline.complete and timeline.newest_id:
+            saved_since = timeline.newest_id
+            cursor_advanced = saved_since != since_id
+        elif not timeline.complete:
+            warnings.append(
+                f"Stopped after {len(timeline.posts)} posts while more pages remain. "
+                "The incremental cursor was not moved. Re-run with a higher --max-posts "
+                "to finish this backlog."
+            )
+        if timeline.skipped:
+            warnings.append(f"Skipped {timeline.skipped} posts that could not be parsed.")
+        store.set_sync_state(
+            SyncState(user_id=account.user_id, since_id=saved_since, last_sync_at=moment)
+        )
+
+    fresh_ids = {post.id for post in timeline.posts}
+    private_cutoff = moment - timedelta(days=30)
+    young_ids = store.post_ids_created_since(account.user_id, private_cutoff)
+    # Private fields only for posts under 30 days, including ones just fetched
+    # (the timeline itself never asks for those fields).
+    private_ids = young_ids if include_private else []
+    refresh_cutoff = moment - timedelta(days=refresh_days)
+    refresh_ids = [
+        post_id
+        for post_id in store.post_ids_created_since(account.user_id, refresh_cutoff)
+        if post_id not in fresh_ids and post_id not in private_ids
+    ]
+    refreshed = 0
+    with store.transaction():
+        if private_ids:
+            looked_up = client.lookup_posts(
+                private_ids,
+                user_id=account.user_id,
+                include_private=True,
+            )
+            for post in looked_up:
+                if post.metrics is not None:
+                    post.metrics.captured_at = moment
+                if post.user_id != account.user_id:
+                    post.user_id = account.user_id
+                store.upsert_post(post)
+                refreshed += 1
+            missing = len(private_ids) - len(looked_up)
+            if missing > 0:
+                warnings.append(
+                    f"{missing} posts from the last 30 days were not returned for a private-metric refresh."
+                )
+        if refresh_ids:
+            looked_up = client.lookup_posts(
+                refresh_ids,
+                user_id=account.user_id,
+                include_private=False,
+            )
+            for post in looked_up:
+                if post.metrics is not None:
+                    post.metrics.captured_at = moment
+                if post.user_id != account.user_id:
+                    post.user_id = account.user_id
+                store.upsert_post(post)
+                refreshed += 1
+    if include_private and young_ids and not client.allow_private:
         warnings.append(
             "The API refused non-public and organic metrics. Public metrics were saved. "
             "Those fields are only available for your own posts with user-context auth."

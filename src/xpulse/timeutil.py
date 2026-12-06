@@ -8,18 +8,49 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xpulse.errors import XPulseError
 
+# (strptime pattern, precision). English month names in X's export are parsed
+# separately so the result does not depend on the process locale.
 _FORMATS = (
-    "%Y-%m-%dT%H:%M:%S.%f%z",
-    "%Y-%m-%dT%H:%M:%S%z",
-    "%Y-%m-%d %H:%M:%S%z",
-    "%Y-%m-%d %H:%M%z",
-    "%Y-%m-%d %H:%M:%S",
-    "%Y-%m-%d %H:%M",
-    "%Y-%m-%d",
-    "%m/%d/%Y %H:%M:%S",
-    "%m/%d/%Y %H:%M",
-    "%m/%d/%Y",
-    "%a %b %d %H:%M:%S %z %Y",
+    ("%Y-%m-%dT%H:%M:%S.%f%z", "datetime"),
+    ("%Y-%m-%dT%H:%M:%S%z", "datetime"),
+    ("%Y-%m-%d %H:%M:%S%z", "datetime"),
+    ("%Y-%m-%d %H:%M%z", "datetime"),
+    ("%Y-%m-%d %H:%M:%S", "datetime"),
+    ("%Y-%m-%d %H:%M", "datetime"),
+    ("%Y-%m-%d %I:%M:%S %p", "datetime"),
+    ("%Y-%m-%d %I:%M %p", "datetime"),
+    ("%Y-%m-%d", "date"),
+    ("%Y/%m/%d %H:%M:%S", "datetime"),
+    ("%Y/%m/%d %H:%M", "datetime"),
+    ("%Y/%m/%d %I:%M:%S %p", "datetime"),
+    ("%Y/%m/%d %I:%M %p", "datetime"),
+    ("%Y/%m/%d", "date"),
+    ("%m/%d/%Y %H:%M:%S", "datetime"),
+    ("%m/%d/%Y %H:%M", "datetime"),
+    ("%m/%d/%Y %I:%M:%S %p", "datetime"),
+    ("%m/%d/%Y %I:%M %p", "datetime"),
+    ("%m/%d/%Y", "date"),
+    ("%a %b %d %H:%M:%S %z %Y", "datetime"),
+)
+
+_MONTHS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+# "Wed, Dec 03, 2025" and "Dec 03, 2025", with an optional 12-hour or 24-hour time.
+_EXPORT_DATE = re.compile(
+    r"^(?:[A-Za-z]{3},?\s+)?([A-Za-z]{3})\s+(\d{1,2}),\s*(\d{4})"
+    r"(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?)?$"
 )
 
 
@@ -36,28 +67,86 @@ def to_utc_iso(value: datetime) -> str:
 
 def parse_datetime(value: str, *, tz: ZoneInfo | None = None) -> datetime:
     """Parse an API, CSV, or ISO timestamp. Naive values use `tz` or UTC."""
+    parsed, _precision = parse_timestamp(value, tz=tz)
+    return parsed
+
+
+def parse_timestamp(value: str, *, tz: ZoneInfo | None = None) -> tuple[datetime, str]:
+    """Return a UTC datetime and ``date`` or ``datetime``.
+
+    ``date`` means the source had a calendar day and no clock time. Those rows
+    must not be treated as midnight posts.
+    """
     text = value.strip()
     if not text:
         raise XPulseError("Missing a datetime value.")
+    exported = _parse_export_date(text)
+    if exported is not None:
+        parsed, precision = exported
+    else:
+        parsed, precision = _parse_generic(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz or timezone.utc)
+    return parsed.astimezone(timezone.utc), precision
+
+
+def _parse_export_date(text: str) -> tuple[datetime, str] | None:
+    match = _EXPORT_DATE.match(text.strip())
+    if match is None:
+        return None
+    month = _MONTHS.get(match.group(1).lower())
+    if month is None:
+        return None
+    day = int(match.group(2))
+    year = int(match.group(3))
+    if match.group(4) is None:
+        try:
+            return datetime(year, month, day), "date"
+        except ValueError:
+            return None
+    hour = int(match.group(4))
+    minute = int(match.group(5))
+    second = int(match.group(6) or 0)
+    ampm = match.group(7)
+    if ampm:
+        hour = _hour_12_to_24(hour, ampm)
+    try:
+        return datetime(year, month, day, hour, minute, second), "datetime"
+    except ValueError:
+        return None
+
+
+def _hour_12_to_24(hour: int, ampm: str) -> int:
+    if not 1 <= hour <= 12:
+        raise ValueError(hour)
+    afternoon = ampm.lower() == "pm"
+    if hour == 12:
+        return 12 if afternoon else 0
+    return hour + 12 if afternoon else hour
+
+
+def _parse_generic(text: str) -> tuple[datetime, str]:
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    # "2026-02-01 15:00 +0000" -> space before offset becomes compatible.
     text = re.sub(r"\s+([+-]\d{4})$", r"\1", text)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         parsed = None
-        for fmt in _FORMATS:
+        precision = "datetime"
+        for fmt, kind in _FORMATS:
             try:
                 parsed = datetime.strptime(text, fmt)
-                break
             except ValueError:
                 continue
+            precision = kind
+            break
         if parsed is None:
-            raise XPulseError(f"Could not parse datetime: {value!r}") from None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=tz or timezone.utc)
-    return parsed.astimezone(timezone.utc)
+            raise XPulseError(f"Could not parse datetime: {text!r}") from None
+        return parsed, precision
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return parsed, "date"
+    return parsed, "datetime"
 
 
 def load_timezone(name: str | None) -> ZoneInfo:

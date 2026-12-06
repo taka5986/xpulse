@@ -174,7 +174,7 @@ def test_pagination_rate_limit_private_fallback_and_field_names():
     assert [post.id for post in result.posts] == ["900000000000000201", "900000000000000102"]
     assert result.complete is True
     assert result.newest_id == "900000000000000201"
-    assert client.allow_private is False
+    assert client.allow_private is True
     assert client.profile.name == "post"
     sent_fields = [
         call.url.params.get("post.fields", "") for call in calls if "post.fields" in call.url.params

@@ -67,7 +67,8 @@ def assert_loopback(redirect_uri: str) -> None:
     if parsed.scheme != "http" or host not in _LOOPBACK:
         raise AuthError(
             "Redirect URI must be http on 127.0.0.1, localhost, or ::1 "
-            "(for example http://127.0.0.1:8737/callback)."
+            "(for example http://127.0.0.1:8737/callback). "
+            "Use 127.0.0.1 in the app settings. localhost can resolve to ::1, and the listener binds 127.0.0.1 unless the URI itself is ::1."
         )
     if parsed.username or parsed.password:
         raise AuthError("Redirect URI must not include a username or password.")
@@ -162,11 +163,11 @@ def wait_for_callback(redirect_uri: str, state: str, *, timeout: float = 180) ->
             query = parse_qs(incoming.query)
             got_state = (query.get("state") or [""])[0]
             if got_state != state:
-                box["error"] = "state mismatch"
+                # A favicon, a browser retry, or another local request must not abort login.
                 _reply(
                     self,
                     400,
-                    "Authorization failed because the state did not match. Close this window and try again.",
+                    "This request did not match the login in progress. xpulse is still waiting.",
                 )
                 return
             if query.get("error"):

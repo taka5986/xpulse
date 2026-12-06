@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS posts (
     permalink TEXT,
     source TEXT NOT NULL,
     is_retweet INTEGER NOT NULL DEFAULT 0,
+    time_precision TEXT NOT NULL DEFAULT 'datetime',
+    new_follows INTEGER,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_posts_user_created ON posts(user_id, created_at);
@@ -83,10 +85,14 @@ CREATE TABLE IF NOT EXISTS account_daily (
     reposts INTEGER,
     replies INTEGER,
     posts_published INTEGER,
+    new_follows INTEGER,
+    unfollows INTEGER,
     source TEXT NOT NULL,
     PRIMARY KEY (user_id, day)
 );
 """
+
+USER_VERSION = 2
 
 
 def _dumps(value) -> str:
@@ -110,9 +116,54 @@ class Store:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
+        self._autocommit = True
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        self._migrate()
+        self._commit()
+
+    def _commit(self) -> None:
+        if self._autocommit:
+            self.conn.commit()
+
+    def transaction(self):
+        """Batch writes. Nested calls join the transaction that is already open."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _context():
+            if not self._autocommit:
+                yield self
+                return
+            self._autocommit = False
+            try:
+                yield self
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            finally:
+                self._autocommit = True
+
+        return _context()
+
+    def _migrate(self) -> None:
+        post_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(posts)")}
+        if "time_precision" not in post_cols:
+            self.conn.execute(
+                "ALTER TABLE posts ADD COLUMN time_precision TEXT NOT NULL DEFAULT 'datetime'"
+            )
+        if "new_follows" not in post_cols:
+            self.conn.execute("ALTER TABLE posts ADD COLUMN new_follows INTEGER")
+        daily_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(account_daily)")}
+        if "new_follows" not in daily_cols:
+            self.conn.execute("ALTER TABLE account_daily ADD COLUMN new_follows INTEGER")
+        if "unfollows" not in daily_cols:
+            self.conn.execute("ALTER TABLE account_daily ADD COLUMN unfollows INTEGER")
+        self.conn.execute(f"PRAGMA user_version = {USER_VERSION}")
 
     def close(self) -> None:
         self.conn.close()
@@ -128,7 +179,7 @@ class Store:
             "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
-        self.conn.commit()
+        self._commit()
 
     def get_meta(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -153,7 +204,7 @@ class Store:
                 to_utc_iso(updated_at),
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def get_account(self, user_id: str) -> Account | None:
         row = self.conn.execute("SELECT * FROM accounts WHERE user_id = ?", (user_id,)).fetchone()
@@ -193,7 +244,7 @@ class Store:
                 snapshot.source,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def follower_snapshots(self, user_id: str) -> list[FollowerSnapshot]:
         rows = self.conn.execute(
@@ -220,12 +271,20 @@ class Store:
             INSERT INTO posts(
                 id, user_id, text, note_text, created_at, conversation_id, in_reply_to_user_id,
                 lang, refs_json, hashtags_json, urls_json, mentions_json, media_json, permalink,
-                source, is_retweet, updated_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source, is_retweet, time_precision, new_follows, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 text = CASE WHEN excluded.text != '' THEN excluded.text ELSE posts.text END,
                 note_text = COALESCE(excluded.note_text, posts.note_text),
-                created_at = excluded.created_at,
+                created_at = CASE
+                    WHEN excluded.time_precision = 'date' AND posts.time_precision = 'datetime'
+                    THEN posts.created_at
+                    ELSE excluded.created_at
+                END,
+                time_precision = CASE
+                    WHEN posts.time_precision = 'datetime' THEN posts.time_precision
+                    ELSE excluded.time_precision
+                END,
                 conversation_id = COALESCE(excluded.conversation_id, posts.conversation_id),
                 in_reply_to_user_id = COALESCE(excluded.in_reply_to_user_id, posts.in_reply_to_user_id),
                 lang = COALESCE(excluded.lang, posts.lang),
@@ -235,8 +294,12 @@ class Store:
                 mentions_json = CASE WHEN excluded.mentions_json != '[]' THEN excluded.mentions_json ELSE posts.mentions_json END,
                 media_json = CASE WHEN excluded.media_json != '[]' THEN excluded.media_json ELSE posts.media_json END,
                 permalink = COALESCE(excluded.permalink, posts.permalink),
-                source = excluded.source,
+                source = CASE
+                    WHEN excluded.time_precision = 'date' AND posts.source = 'api' THEN posts.source
+                    ELSE excluded.source
+                END,
                 is_retweet = excluded.is_retweet,
+                new_follows = COALESCE(excluded.new_follows, posts.new_follows),
                 updated_at = excluded.updated_at
             """,
             (
@@ -256,6 +319,8 @@ class Store:
                 post.permalink,
                 post.source,
                 1 if post.is_retweet else 0,
+                post.time_precision if post.time_precision in {"date", "datetime"} else "datetime",
+                post.new_follows,
                 to_utc_iso(post.metrics.captured_at if post.metrics else post.created_at),
             ),
         )
@@ -265,7 +330,7 @@ class Store:
         for point in post.history:
             if self.add_metric(post.id, point, skip_unchanged=skip_unchanged_metric):
                 inserted = True
-        self.conn.commit()
+        self._commit()
         return inserted
 
     def add_metric(self, post_id: str, metric: Metric, *, skip_unchanged: bool = False) -> bool:
@@ -370,7 +435,7 @@ class Store:
                 to_utc_iso(state.last_sync_at) if state.last_sync_at else None,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def upsert_account_daily(
         self,
@@ -384,12 +449,15 @@ class Store:
         replies: int | None,
         posts_published: int | None,
         source: str,
+        new_follows: int | None = None,
+        unfollows: int | None = None,
     ) -> None:
         self.conn.execute(
             """
             INSERT INTO account_daily(
-                user_id, day, impressions, engagements, likes, reposts, replies, posts_published, source
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                user_id, day, impressions, engagements, likes, reposts, replies, posts_published,
+                new_follows, unfollows, source
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, day) DO UPDATE SET
                 impressions = excluded.impressions,
                 engagements = excluded.engagements,
@@ -397,6 +465,8 @@ class Store:
                 reposts = excluded.reposts,
                 replies = excluded.replies,
                 posts_published = excluded.posts_published,
+                new_follows = COALESCE(excluded.new_follows, account_daily.new_follows),
+                unfollows = COALESCE(excluded.unfollows, account_daily.unfollows),
                 source = excluded.source
             """,
             (
@@ -408,10 +478,12 @@ class Store:
                 reposts,
                 replies,
                 posts_published,
+                new_follows,
+                unfollows,
                 source,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def account_daily(self, user_id: str) -> list[dict]:
         rows = self.conn.execute(
@@ -461,6 +533,8 @@ def _post_from_row(row, latest: Metric | None, history: list[Metric]) -> Post:
         permalink=row["permalink"],
         source=row["source"],
         is_retweet=bool(row["is_retweet"]),
+        time_precision=row["time_precision"] or "datetime",
+        new_follows=row["new_follows"],
         metrics=latest,
         history=list(history),
     )

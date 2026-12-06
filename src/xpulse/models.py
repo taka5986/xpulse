@@ -73,6 +73,9 @@ class Post:
     permalink: str | None = None
     source: str = "api"
     is_retweet: bool = False
+    # "date" means the source had no clock time (X's analytics export).
+    time_precision: str = "datetime"
+    new_follows: int | None = None
     metrics: Metric | None = None
     history: list[Metric] = field(default_factory=list)
     labels: list[str] = field(default_factory=list)
@@ -86,6 +89,8 @@ class Post:
     imp_per_1k: float | None = None
     local_hour: int | None = None
     local_dow: int | None = None
+    followers_approximate: bool = False
+    immature: bool = False
 
     @property
     def display_text(self) -> str:

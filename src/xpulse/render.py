@@ -100,6 +100,12 @@ def render_markdown(report: dict) -> str:
     lines.append(
         f"Original posts only, scored by median {report['score_basis_label']}. Timezone: {report['timezone']}."
     )
+    if report.get("score_basis_note"):
+        lines.append(report["score_basis_note"])
+    lines.append(
+        "Posts younger than 48 hours are left out of these patterns. "
+        "Day-and-hour cells are exploratory; recommendations use hour of day and day of week."
+    )
     lines.extend(["", _times_table(report["best_times"], "Best sampled hours"), ""])
     lines.extend([_times_table(report["weak_times"], "Quiet sampled hours"), ""])
     lines.extend([_block_table(report["blocks"]), ""])
@@ -424,15 +430,28 @@ def render_top(rows: list[dict], *, metric: str) -> str:
 def render_best_times(report: dict) -> str:
     lines = [
         f"Best times · {report['timezone']}",
-        f"Scored by median {report['score_basis_label']} on original posts.",
+        f"Scored by median {report['score_basis_label']} on original posts at least 48 hours old.",
         f"Evidence: last {report['evidence']['days']} days, {report['evidence']['original_posts']} original posts.",
+        "Hour of day and day of week drive the recommendations. A single day-and-hour cell is exploratory.",
         "",
-        _times_table(report["best_times"], "Strongest hours")
-        .replace("|", " ")
-        .replace("---", "   "),
-        "",
-        "Blocks:",
+        "Hour of day:",
     ]
+    for row in report.get("hours") or []:
+        if not row.get("posts"):
+            continue
+        lines.append(
+            f"  {row['label']:<8} posts {row['posts']:<4} score {_fmt_num(row['score']):>8}  "
+            f"{_fmt_lift(row['lift'])}  {row.get('confidence', '')}"
+        )
+    lines.extend(["", "Day and hour (exploratory):"])
+    if not report.get("best_times"):
+        lines.append("  none yet")
+    for cell in report.get("best_times") or []:
+        lines.append(
+            f"  {cell['day']:<10} {cell['hour']:02d}:00  posts {cell['posts']:<4} "
+            f"{_fmt_lift(cell['lift'])}  {cell.get('confidence', '')}"
+        )
+    lines.extend(["", "Blocks:"])
     for block in report["blocks"]:
         lines.append(
             f"  {block['name']:<14} {block['start_hour']:02d}-{block['end_hour']:02d}  "
@@ -453,7 +472,10 @@ def _account_label(report: dict) -> str:
 
 def _md(value) -> str:
     text = "" if value is None else str(value)
-    return text.replace("\n", " ").replace("|", "\\|")
+    text = text.replace("\\", "\\\\").replace("\r", " ").replace("\n", " ")
+    for char in ("*", "_", "`", "[", "]", "<", ">", "|"):
+        text = text.replace(char, "\\" + char)
+    return text
 
 
 def _md_row(label, current, previous, change) -> str:

@@ -87,9 +87,12 @@ class SecretStore:
             os.chmod(self.directory, 0o700)
         payload = json.dumps(data, indent=2) + "\n"
         temp = self.path.with_suffix(".json.tmp")
-        temp.write_text(payload, encoding="utf-8")
-        if os.name == "posix":
-            os.chmod(temp, 0o600)
+        # Create the file at 0600 instead of writing it world-readable and chmodding after.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        mode = 0o600 if os.name == "posix" else 0o666
+        descriptor = os.open(temp, flags, mode)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload)
         temp.replace(self.path)
         if os.name == "posix":
             os.chmod(self.path, 0o600)

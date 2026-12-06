@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import random
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from xpulse import __version__
@@ -29,6 +30,7 @@ LENGTH_BUCKETS = (
     ("long-form", 281, 10**9),
 )
 DECAY_HOURS = (1, 3, 6, 12, 24, 48, 72, 168)
+MATURE_AFTER = timedelta(hours=48)
 BASIS_PHRASE = {
     "impressions_per_1k_followers": "impressions per 1,000 followers",
     "impressions": "impressions",
@@ -86,13 +88,16 @@ def prepare_posts(posts: list[Post], snapshots: list[FollowerSnapshot], tz: Zone
         post.er = None
         if post.impressions and post.engagements is not None:
             post.er = post.engagements / post.impressions
-        post.followers = _followers_asof(ordered, post.created_at)
+        followers, approximate = _followers_asof(ordered, post.created_at)
+        post.followers = followers
+        post.followers_approximate = approximate
         post.imp_per_1k = None
         if post.impressions is not None and post.followers:
             post.imp_per_1k = post.impressions / post.followers * 1000
         local = ensure_aware(post.created_at).astimezone(tz)
-        post.local_hour = local.hour
         post.local_dow = local.weekday()
+        # A date-only export has no clock time. Hour 0 would be a fiction.
+        post.local_hour = None if post.time_precision == "date" else local.hour
 
 
 def build_report(
@@ -104,12 +109,14 @@ def build_report(
     tz: ZoneInfo,
     days: int = 28,
     evidence_days: int = 90,
-    min_posts: int = 3,
+    min_posts: int = 5,
     demo: bool = False,
     account_daily: list[dict] | None = None,
 ) -> dict:
     moment = ensure_aware(now)
+    snapshots = extend_follower_history(snapshots, account_daily or [], account.user_id)
     prepare_posts(posts, snapshots, tz)
+    _mark_immature(posts, moment)
     days = max(1, days)
     evidence_days = max(evidence_days, days)
     end = moment
@@ -120,27 +127,40 @@ def build_report(
     period_posts = _between(usable, period_start, end)
     previous_posts = _between(usable, prev_start, period_start)
     evidence_posts = _between(usable, evidence_start, end)
-    originals = [post for post in evidence_posts if "reply" not in post.labels]
-    basis = _choose_basis(originals or evidence_posts)
+    # Patterns ignore posts that are still accumulating impressions.
+    pattern_posts = [post for post in evidence_posts if not post.immature]
+    originals = [post for post in pattern_posts if "reply" not in post.labels]
+    timed = [post for post in originals if post.local_hour is not None]
+    basis = _choose_basis(timed or originals or pattern_posts)
     summary = _summarize(period_posts, snapshots, period_start, end)
+    summary["immature_posts"] = sum(1 for post in period_posts if post.immature)
+    summary["mature_impressions"] = total(
+        [post.impressions for post in period_posts if not post.immature]
+    )
+    summary["date_only_posts"] = sum(1 for post in period_posts if post.time_precision == "date")
     previous = _summarize(previous_posts, snapshots, prev_start, period_start)
-    cells = _heatmap(originals, basis)
-    overall = median([_score(post, basis) for post in originals])
+    cells = _heatmap(timed, basis)
+    overall = median([_score(post, basis) for post in timed])
     for cell in cells:
         cell["lift"] = lift(cell["score"], overall)
+        cell["confidence"] = _confidence(cell["posts"])
     best = _ranked_cells(cells, min_posts, reverse=True, limit=5)
     weak = _ranked_cells(cells, min_posts, reverse=False, limit=5)
-    blocks = _blocks(originals, basis, overall)
-    formats = _group_table(evidence_posts, basis, lambda post: post.labels, FORMAT_LABELS, "format")
-    lengths = _length_tables(evidence_posts, basis)
-    topics, keyword_map = _topics(evidence_posts, basis)
-    for post in evidence_posts:
+    blocks = _blocks(timed, basis, overall)
+    hour_rows = _marginal(timed, basis, "hour")
+    weekday_rows = _marginal(originals, basis, "dow")
+    _mark_supported(hour_rows, timed, basis, "local_hour")
+    _mark_supported(weekday_rows, originals, basis, "local_dow")
+    formats = _group_table(pattern_posts, basis, lambda post: post.labels, FORMAT_LABELS, "format")
+    lengths = _length_tables(pattern_posts, basis)
+    topics, keyword_map = _topics(pattern_posts, basis)
+    for post in pattern_posts:
         post_keywords = keyword_map.get(post.id, [])
         post.hashtags = _merged_tags(post)
         post.keywords = post_keywords
-    languages = _languages(evidence_posts)
+    languages = _languages(pattern_posts)
     top_rows = [_post_row(post, tz) for post in _sorted_by_impressions(period_posts)[:8]]
-    outliers, shared = _outliers_and_traits(evidence_posts, period_posts, tz)
+    outliers, shared = _outliers_and_traits(pattern_posts, period_posts, tz)
     attribution = _attribution(evidence_posts, snapshots, evidence_start, end, tz)
     decay = _decay(evidence_posts)
     daily = _daily(period_posts, tz, period_start, end)
@@ -152,11 +172,13 @@ def build_report(
     recommendations = _recommendations(
         tz=tz,
         basis=basis,
-        evidence_posts=evidence_posts,
+        evidence_posts=pattern_posts,
         originals=originals,
         best=best,
         weak=weak,
         blocks=blocks,
+        hours=hour_rows,
+        weekdays=weekday_rows,
         formats=formats,
         lengths=lengths,
         topics=topics,
@@ -165,6 +187,21 @@ def build_report(
         shared=shared,
         min_posts=min_posts,
     )
+    approximate = sum(
+        1 for post in pattern_posts if post.followers_approximate and post.impressions is not None
+    )
+    derived_days = sum(1 for item in snapshots if item.source == "derived")
+    if approximate:
+        basis_note = (
+            f"{approximate} scored posts use an approximate follower count. "
+            "Posts from before the first snapshot reuse that earliest count."
+        )
+        if derived_days:
+            basis_note += f" {derived_days} earlier days were reconstructed from New follows and Unfollows in the CSV, and those counts are approximate too."
+    elif basis == "impressions_per_1k_followers":
+        basis_note = "Follower counts come from snapshots taken at or before each post."
+    else:
+        basis_note = "Fewer than half of the scored posts have a follower count, so this report ranks raw impressions."
     report = {
         "tool": "xpulse",
         "version": __version__,
@@ -189,12 +226,15 @@ def build_report(
         },
         "score_basis": basis,
         "score_basis_label": BASIS_PHRASE[basis],
+        "score_basis_note": basis_note,
         "summary": summary,
         "previous": previous,
         "deltas": _deltas(summary, previous),
         "recommendations": recommendations,
         "best_times": best,
         "weak_times": weak,
+        "hours": hour_rows,
+        "weekdays": weekday_rows,
         "blocks": blocks,
         "heatmap": cells,
         "formats": formats,
@@ -230,21 +270,34 @@ def build_comparison(
     tz: ZoneInfo,
     current: tuple[datetime, datetime, str],
     baseline: tuple[datetime, datetime, str],
+    account_daily: list[dict] | None = None,
+    user_id: str | None = None,
 ) -> dict:
+    if user_id:
+        snapshots = extend_follower_history(snapshots, account_daily or [], user_id)
     prepare_posts(posts, snapshots, tz)
     usable = [post for post in posts if "retweet" not in post.labels and not post.is_retweet]
 
     def side(window: tuple[datetime, datetime, str]) -> dict:
         start, end, label = window
+        _mark_immature(usable, end)
         chosen = _between(usable, start, end)
-        originals = [post for post in chosen if "reply" not in post.labels]
-        basis = _choose_basis(originals or chosen)
+        mature = [post for post in chosen if not post.immature]
+        originals = [
+            post for post in mature if "reply" not in post.labels and post.local_hour is not None
+        ]
+        basis = _choose_basis(originals or mature or chosen)
         summary = _summarize(chosen, snapshots, start, end)
-        formats = _group_table(chosen, basis, lambda post: post.labels, FORMAT_LABELS, "format")
-        ranked = [row for row in formats if row["posts"] >= 3 and row["score"] is not None]
+        summary["mature_impressions"] = total(
+            [post.impressions for post in chosen if not post.immature]
+        )
+        formats = _group_table(
+            mature or chosen, basis, lambda post: post.labels, FORMAT_LABELS, "format"
+        )
+        ranked = [row for row in formats if row["posts"] >= 5 and row["score"] is not None]
         ranked.sort(key=lambda row: row["score"], reverse=True)
         blocks = _blocks(originals, basis, median([_score(post, basis) for post in originals]))
-        strong = [block for block in blocks if block["posts"] >= 3 and block["score"] is not None]
+        strong = [block for block in blocks if block["posts"] >= 8 and block["score"] is not None]
         strong.sort(key=lambda block: block["score"], reverse=True)
         return {
             "label": label,
@@ -311,15 +364,141 @@ def _between(posts: list[Post], start: datetime, end: datetime) -> list[Post]:
     return [post for post in posts if start <= ensure_aware(post.created_at) < end]
 
 
-def _followers_asof(snapshots: list[FollowerSnapshot], moment: datetime) -> int | None:
+def _followers_asof(snapshots: list[FollowerSnapshot], moment: datetime) -> tuple[int | None, bool]:
+    """Return (count, approximate).
+
+    Posts from before the first snapshot reuse that earliest count and are
+    marked approximate, so a 3,200-post backfill can still be scored per follower.
+    """
     found = None
+    approximate = False
     when = ensure_aware(moment)
     for snapshot in snapshots:
         if ensure_aware(snapshot.captured_at) <= when:
             found = snapshot.followers_count
+            approximate = snapshot.source == "derived"
         else:
             break
-    return found
+    if found is None and snapshots:
+        return snapshots[0].followers_count, True
+    return found, approximate
+
+
+def extend_follower_history(
+    snapshots: list[FollowerSnapshot], daily_rows: list[dict], user_id: str
+) -> list[FollowerSnapshot]:
+    """Walk New follows and Unfollows backward from the earliest absolute snapshot.
+
+    The reconstructed days are marked source ``derived``. Without an absolute
+    snapshot there is no base to subtract from, so the list is returned as-is.
+    """
+    ordered = sorted(snapshots, key=lambda item: ensure_aware(item.captured_at))
+    usable = [
+        row
+        for row in daily_rows
+        if row.get("new_follows") is not None or row.get("unfollows") is not None
+    ]
+    if not ordered or not usable:
+        return ordered
+    by_day = {str(row.get("day")): row for row in usable}
+    anchor = ordered[0]
+    count = anchor.followers_count
+    day = ensure_aware(anchor.captured_at).date()
+    synthetic: list[FollowerSnapshot] = []
+    for _ in range(len(by_day) + 1):
+        row = by_day.get(day.isoformat())
+        if row is None:
+            break
+        net = int(row.get("new_follows") or 0) - int(row.get("unfollows") or 0)
+        count -= net
+        day = day - timedelta(days=1)
+        if day.isoformat() not in by_day:
+            break
+        synthetic.append(
+            FollowerSnapshot(
+                user_id=user_id,
+                captured_at=datetime(day.year, day.month, day.day, 23, 59, tzinfo=timezone.utc),
+                followers_count=max(count, 0),
+                source="derived",
+            )
+        )
+    return sorted(synthetic + ordered, key=lambda item: ensure_aware(item.captured_at))
+
+
+def _mark_immature(posts: list[Post], moment: datetime) -> None:
+    cutoff = ensure_aware(moment) - MATURE_AFTER
+    for post in posts:
+        post.immature = ensure_aware(post.created_at) > cutoff
+
+
+def _confidence(posts: int) -> str:
+    if posts >= 12:
+        return "ok"
+    if posts >= 5:
+        return "low"
+    return "sparse"
+
+
+def _marginal(posts: list[Post], basis: str, kind: str) -> list[dict]:
+    overall = median([_score(post, basis) for post in posts])
+    rows = []
+    if kind == "hour":
+        keys = [(hour, f"{hour:02d}:00") for hour in range(24)]
+        attr = "local_hour"
+    else:
+        keys = [(dow, day_name(dow)) for dow in range(7)]
+        attr = "local_dow"
+    for key, label in keys:
+        group = [post for post in posts if getattr(post, attr) == key]
+        score = median([_score(post, basis) for post in group])
+        rows.append(
+            {
+                "key": key,
+                "label": label,
+                "posts": len(group),
+                "score": score,
+                "median_er": median([post.er for post in group]),
+                "lift": lift(score, overall),
+                "confidence": _confidence(len(group)),
+                "supported": False,
+            }
+        )
+    return rows
+
+
+def _mark_supported(rows: list[dict], posts: list[Post], basis: str, attr: str) -> None:
+    rng = random.Random(20261206)
+    for row in rows:
+        if row["posts"] < 8 or row.get("lift") is None or row["lift"] < 0.15:
+            row["supported"] = False
+            continue
+        row["supported"] = _bootstrap_ahead(posts, basis, attr, row["key"], rng)
+
+
+def _bootstrap_ahead(
+    posts: list[Post], basis: str, attr: str, key: int, rng: random.Random
+) -> bool:
+    """True when a resampled median stays ahead of the other posts in 90% of draws."""
+    values = [
+        score
+        for post in posts
+        if getattr(post, attr) == key and (score := _score(post, basis)) is not None
+    ]
+    rest = [
+        score
+        for post in posts
+        if getattr(post, attr) != key and (score := _score(post, basis)) is not None
+    ]
+    if len(values) < 8 or not rest:
+        return False
+    wins = 0
+    draws = 200
+    for _ in range(draws):
+        sample = median([values[rng.randrange(len(values))] for _ in range(len(values))])
+        baseline = median([rest[rng.randrange(len(rest))] for _ in range(len(rest))])
+        if sample is not None and baseline and sample > baseline:
+            wins += 1
+    return wins / draws >= 0.9
 
 
 def _choose_basis(posts: list[Post]) -> str:
@@ -927,6 +1106,8 @@ def _daily_rows(rows: list[dict], tz: ZoneInfo, start: datetime, end: datetime) 
                     "reposts": row.get("reposts"),
                     "replies": row.get("replies"),
                     "posts_published": row.get("posts_published"),
+                    "new_follows": row.get("new_follows"),
+                    "unfollows": row.get("unfollows"),
                 }
             )
     return picked
@@ -941,6 +1122,8 @@ def _recommendations(
     best: list[dict],
     weak: list[dict],
     blocks: list[dict],
+    hours: list[dict],
+    weekdays: list[dict],
     formats: list[dict],
     lengths: list[dict],
     topics: list[dict],
@@ -951,41 +1134,60 @@ def _recommendations(
 ) -> list[dict]:
     phrase = BASIS_PHRASE.get(basis, "reach")
     recs: list[dict] = []
-    strong_cells = [cell for cell in best if cell.get("lift") is not None and cell["lift"] >= 0.15][
-        :3
-    ]
-    if strong_cells:
+    del best
+    strong_hours = [row for row in hours if row.get("supported")][:3]
+    if strong_hours:
         bits = [
-            f"{cell['day']} {cell['hour']:02d}:00 ({cell['posts']} posts, {cell['lift']:+.0%} vs your median)"
-            for cell in strong_cells
+            f"{row['label']} ({row['posts']} posts, {row['lift']:+.0%}, {row['confidence']} confidence)"
+            for row in strong_hours
         ]
         recs.append(
             {
-                "id": "best-windows",
+                "id": "best-hours",
                 "kind": "do-more",
-                "title": "Post more in the windows that already clear your median",
+                "title": "Some hours of day tend to run ahead in this sample",
                 "text": (
-                    f"In {timezone_label(tz)}, original posts do better at "
+                    f"In {timezone_label(tz)}, grouping posts across weekdays, these hours are ahead of the other hours: "
                     + "; ".join(bits)
-                    + ". "
-                    f"The score is median {phrase}. Replies are left out of this timing view because their reach depends on the post you answered."
+                    + f". The score is median {phrase}. "
+                    "Day-and-hour cells in the heatmap are exploratory: picking the best of 168 small groups overstates a lucky cell. "
+                    "Replies are left out because their reach depends on the post you answered."
                 ),
             }
         )
-    weak_cells = [cell for cell in weak if cell.get("lift") is not None and cell["lift"] <= -0.25][
-        :2
-    ]
+    strong_days = [row for row in weekdays if row.get("supported")][:2]
+    if strong_days:
+        bits = [f"{row['label']} ({row['posts']} posts, {row['lift']:+.0%})" for row in strong_days]
+        recs.append(
+            {
+                "id": "best-weekdays",
+                "kind": "do-more",
+                "title": "Some weekdays tend to run ahead in this sample",
+                "text": "Across the whole day, these weekdays are ahead of the others: "
+                + "; ".join(bits)
+                + ".",
+            }
+        )
+    weak_cells = [
+        cell
+        for cell in weak
+        if cell.get("lift") is not None
+        and cell["lift"] <= -0.25
+        and cell["posts"] >= max(5, min_posts)
+    ][:2]
     if weak_cells:
         bits = [
-            f"{cell['day']} {cell['hour']:02d}:00 ({cell['posts']} posts, {cell['lift']:+.0%})"
+            f"{cell['day']} {cell['hour']:02d}:00 ({cell['posts']} posts, {cell['lift']:+.0%}, {cell.get('confidence', 'low')} confidence)"
             for cell in weak_cells
         ]
         recs.append(
             {
                 "id": "weak-windows",
-                "kind": "do-less",
-                "title": "Give the quiet hours fewer posts",
-                "text": "These sampled hours sit well below your median: " + "; ".join(bits) + ".",
+                "kind": "insight",
+                "title": "A few day-and-hour cells are quiet, on a small sample",
+                "text": "These cells sit below the median. Treat them as a hint, not a rule: "
+                + "; ".join(bits)
+                + ".",
             }
         )
     strong_blocks = [
@@ -1002,10 +1204,11 @@ def _recommendations(
             {
                 "id": "best-block",
                 "kind": "do-more",
-                "title": f"The {block['name'].lower()} block is the reliable stretch",
+                "title": f"The {block['name'].lower()} block is ahead in this sample",
                 "text": (
                     f"{block['name']} ({block['start_hour']:02d}:00–{block['end_hour']:02d}:59, {timezone_label(tz)}) "
-                    f"has {block['posts']} original posts and a median {phrase} {block['lift']:+.0%} versus the other hours."
+                    f"has {block['posts']} original posts and a median {phrase} {block['lift']:+.0%} versus the other hours. "
+                    "That is a sample median, not a promise about the next post."
                 ),
             }
         )
@@ -1023,10 +1226,10 @@ def _recommendations(
             {
                 "id": "weak-block",
                 "kind": "do-less",
-                "title": f"Pull back on {block['name'].lower()} posting",
+                "title": f"{block['name']} is behind the other blocks in this sample",
                 "text": (
-                    f"{block['name']} is {block['lift']:+.0%} versus your other hours across {block['posts']} original posts. "
-                    "Move that effort into the stronger block unless you are deliberately replying to another timezone."
+                    f"{block['name']} is {block['lift']:+.0%} versus the other hours across {block['posts']} original posts. "
+                    "If growth is the goal, try moving some of those posts into a stronger block. Replies to another timezone are a reason to keep them."
                 ),
             }
         )
@@ -1273,10 +1476,15 @@ def _caveats(
         "Engagement rate is (likes + reposts + replies + quotes + bookmarks) / impressions. Link clicks and profile clicks are stored separately and are not inside that rate."
     )
     notes.append(
-        "Posting windows are computed from original posts in the evidence window. Replies are excluded there."
+        "Hour and time-of-day stats use original posts with a real clock time, at least 48 hours old. "
+        "Replies are excluded. Date-only CSV rows stay in day-of-week stats and out of the hour heatmap. "
+        "Posts younger than 48 hours stay in the period totals and out of timing, format, topic, and outlier patterns."
     )
     notes.append(
-        "Non-public and organic metrics are requested only with your own user token, and the X API returns them only for your posts. They are often missing on older posts."
+        "Day-and-hour cells are exploratory. Recommendations use hour-of-day and day-of-week, which have more posts behind each number."
+    )
+    notes.append(
+        "The timeline sync requests public metrics only. Non-public and organic metrics are requested by post id, and only for your own posts from the last 30 days."
     )
     notes.append("GET /2/users/:id/tweets returns at most the most recent 3,200 posts.")
     notes.append(

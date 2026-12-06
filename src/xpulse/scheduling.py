@@ -10,16 +10,17 @@ from __future__ import annotations
 
 CRON_ENV_EXAMPLE = """# Copy to ~/.config/xpulse/cron.env and run: chmod 600 ~/.config/xpulse/cron.env
 # Do not commit the copy that contains real credentials.
-XPULSE_CLIENT_ID=
-XPULSE_CLIENT_SECRET=
+# `export` is required. A plain KEY=value file is not visible to xpulse.
+export XPULSE_CLIENT_ID=
+export XPULSE_CLIENT_SECRET=
 # App-only alternative. Non-public metrics will be unavailable.
-# XPULSE_BEARER_TOKEN=
-# XPULSE_USERNAME=
-XPULSE_TIMEZONE=America/Los_Angeles
+# export XPULSE_BEARER_TOKEN=
+# export XPULSE_USERNAME=
+export XPULSE_TIMEZONE=America/Los_Angeles
 # Optional, only if you also pass --llm
-# XPULSE_LLM_API_KEY=
-# XPULSE_LLM_BASE_URL=https://api.x.ai/v1
-# XPULSE_LLM_MODEL=
+# export XPULSE_LLM_API_KEY=
+# export XPULSE_LLM_BASE_URL=https://api.x.ai/v1
+# export XPULSE_LLM_MODEL=
 """
 
 LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -32,7 +33,7 @@ LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   <array>
     <string>/bin/sh</string>
     <string>-lc</string>
-    <string>. "$HOME/.config/xpulse/cron.env" &amp;&amp; xpulse sync &amp;&amp; xpulse report --weekly --output "$HOME/xpulse-reports/latest"</string>
+    <string>set -a; . "$HOME/.config/xpulse/cron.env"; set +a; xpulse sync &amp;&amp; xpulse report --weekly --output "$HOME/xpulse-reports/latest"</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>
@@ -53,9 +54,13 @@ LAUNCHD_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 
 GHA_WORKFLOW = """name: xpulse weekly report
 
+# Keep this workflow on a private repository. The uploaded report contains post text,
+# and on a public repository any signed-in GitHub user can download Actions artifacts.
 # App-only bearer token. Organic and non-public metrics are not available this way.
 # Prefer launchd or cron on your own machine when you need user-context metrics,
 # because X rotates refresh tokens and this workflow cannot write the new token back.
+# actions/cache keeps the SQLite file, so since_id, follower snapshots, and the
+# previous period survive from one Monday to the next. A fresh runner would not.
 
 on:
   schedule:
@@ -70,6 +75,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Restore the local database
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/xpulse
+          key: xpulse-db-${{ github.repository }}-${{ github.run_id }}
+          restore-keys: |
+            xpulse-db-${{ github.repository }}-
       - name: Install xpulse from this checkout
         run: python -m pip install .
       - name: Sync and write the weekly report
@@ -100,7 +112,7 @@ job can save the new one. A GitHub-hosted runner cannot.
    on purpose.
 
    crontab -e
-   0 8 * * 1 . "$HOME/.config/xpulse/cron.env" && xpulse sync && xpulse report --weekly --output "$HOME/xpulse-reports/$(date +\\%Y-\\%m-\\%d)"
+   0 8 * * 1 set -a; . "$HOME/.config/xpulse/cron.env"; set +a; xpulse sync && xpulse report --weekly --output "$HOME/xpulse-reports/$(date +\\%Y-\\%m-\\%d)"
 
 2. macOS launchd
    Save the plist as ~/Library/LaunchAgents/com.xpulse.weekly.plist
@@ -110,8 +122,9 @@ job can save the new one. A GitHub-hosted runner cannot.
 3. GitHub Actions
    Use an app-only bearer token in repository secrets. Do not put a user
    refresh token in a hosted workflow unless you have a separate way to store
-   the rotated token. The workflow installs xpulse from the checkout and
-   uploads report.md, report.html, and report.json.
+   the rotated token. Keep the repository private: the artifact contains post
+   text. The workflow caches ~/.local/share/xpulse so the database, since_id,
+   and follower snapshots survive between runs.
 
 --- ~/.config/xpulse/cron.env.example ---
 {CRON_ENV_EXAMPLE}

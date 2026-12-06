@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from urllib.parse import urlparse
 
 import httpx
 
@@ -23,8 +25,13 @@ SYSTEM = (
 
 
 def llm_settings() -> dict | None:
-    key = os.environ.get("XPULSE_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not key:
+    if os.environ.get("XPULSE_LLM_API_KEY"):
+        key = os.environ["XPULSE_LLM_API_KEY"]
+        source = "XPULSE_LLM_API_KEY"
+    elif os.environ.get("OPENAI_API_KEY"):
+        key = os.environ["OPENAI_API_KEY"]
+        source = "OPENAI_API_KEY"
+    else:
         return None
     base = (
         os.environ.get("XPULSE_LLM_BASE_URL")
@@ -32,7 +39,7 @@ def llm_settings() -> dict | None:
         or "https://api.openai.com/v1"
     )
     model = os.environ.get("XPULSE_LLM_MODEL") or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
-    return {"api_key": key, "base_url": base.rstrip("/"), "model": model}
+    return {"api_key": key, "base_url": base.rstrip("/"), "model": model, "key_source": source}
 
 
 def enrich_report(
@@ -49,6 +56,12 @@ def enrich_report(
         }
     payload = _payload(report)
     url = settings["base_url"] + "/chat/completions"
+    host = urlparse(settings["base_url"]).netloc or settings["base_url"]
+    print(
+        f"Sending a summary to {host} model {settings['model']} "
+        f"(key from {settings['key_source']}). Post text is included.",
+        file=sys.stderr,
+    )
     body = {
         "model": settings["model"],
         "temperature": 0.2,
@@ -79,13 +92,34 @@ def enrich_report(
         return _failed(
             settings["model"], "The language model did not return the expected JSON object."
         )
+    topics = _topics(parsed.get("topics"))[:8]
+    _apply_labels(report, topics)
     return {
         "model": settings["model"],
         "error": None,
         "patterns": _strings(parsed.get("patterns"))[:6],
         "experiments": _strings(parsed.get("experiments"))[:4],
-        "topics": _topics(parsed.get("topics"))[:8],
+        "topics": topics,
     }
+
+
+def _apply_labels(report: dict, labels: list[dict]) -> None:
+    """Stamp model labels onto topic rows and top posts that share a keyword."""
+    for label in labels:
+        names = {word.casefold() for word in label.get("keywords") or [] if word}
+        names.add(str(label.get("label") or "").casefold())
+        names.discard("")
+        for row in report.get("topics") or []:
+            if str(row.get("name") or "").casefold() in names:
+                row["label"] = label["label"]
+        for row in report.get("top_posts") or []:
+            haystack = " ".join(
+                [str(row.get("text") or "")]
+                + [str(item) for item in row.get("keywords") or []]
+                + [str(item) for item in row.get("labels") or []]
+            ).casefold()
+            if any(name and name in haystack for name in names):
+                row["llm_label"] = label["label"]
 
 
 def _payload(report: dict) -> str:
