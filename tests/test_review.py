@@ -3,29 +3,40 @@
 from __future__ import annotations
 
 import argparse
+import inspect
+import json
 import stat
 import sys
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 
-from xpulse.analyze import build_report, extend_follower_history
+from xpulse import sync as sync_module
+from xpulse.analyze import build_comparison, build_report, extend_follower_history
 from xpulse.cli import _session, main
-from xpulse.client import XClient
+from xpulse.client import USER_FIELDS, XClient, query_errors, user_query
 from xpulse.config import timezone_choice
 from xpulse.csv_import import import_csv
 from xpulse.errors import ApiError, XPulseError
 from xpulse.llm import enrich_report
 from xpulse.models import Account, FollowerSnapshot, Metric, Post
-from xpulse.render import _md, render_best_times
+from xpulse.render import (
+    _md,
+    render_best_times,
+    render_comparison,
+    render_html,
+    render_markdown,
+    terminal_summary,
+)
 from xpulse.scheduling import CRON_ENV_EXAMPLE, GHA_WORKFLOW, LAUNCHD_PLIST
 from xpulse.secrets import SecretStore
 from xpulse.store import Store
 from xpulse.sync import sync_account
-from xpulse.timeutil import parse_timestamp
+from xpulse.timeutil import parse_period, parse_timestamp
 from xpulse.topics import mine_keywords
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -204,9 +215,12 @@ def test_follower_backfill_is_marked_approximate():
     )
     assert early.followers_approximate is True
     assert early.followers == 990
+    assert early.imp_per_1k is None
     assert later.followers == 1000
     assert later.followers_approximate is False
+    assert later.imp_per_1k == pytest.approx(100)
     assert "approximate" in report["score_basis_note"]
+    assert "left out" in report["score_basis_note"]
 
 
 def test_immature_posts_are_left_out_of_patterns():
@@ -238,6 +252,40 @@ def test_immature_posts_are_left_out_of_patterns():
     )
     assert report["summary"]["immature_posts"] == 1
     assert report["summary"]["posts"] == 2
+    assert report["summary"]["mature_impressions"] == 500
+    assert report["summary"]["impressions"] == 505
+    rendered = "\n".join(
+        [
+            render_markdown(report),
+            render_html(report),
+            terminal_summary(report),
+        ]
+    )
+    assert "1 of 2 posts are still under 48 hours old" in rendered
+    assert "Impressions (48h+)" in render_markdown(report)
+    previous_post = Post(
+        id="older",
+        user_id=user,
+        text="previous window",
+        created_at=moment - timedelta(days=10),
+        metrics=Metric(captured_at=moment, impressions=250, likes=10, source="api"),
+    )
+    current = parse_period("7d", now=moment, tz=UTC)
+    baseline_end = current[0]
+    baseline = (baseline_end - timedelta(days=7), baseline_end, "previous 7 days")
+    comparison = build_comparison(
+        posts=[old, fresh, previous_post],
+        snapshots=[FollowerSnapshot(user, moment - timedelta(days=30), 1000, source="api")],
+        tz=UTC,
+        current=current,
+        baseline=baseline,
+        user_id=user,
+    )
+    compared = render_comparison(comparison)
+    assert "under 48 hours" in compared
+    assert "Impressions (48h+)" in compared
+    assert comparison["current"]["summary"]["mature_impressions"] == 500
+    assert comparison["deltas"]["mature_impressions_pct"] == pytest.approx(1.0)
     assert all(
         cell["posts"] == 0 or cell["hour"] != fresh.created_at.hour or cell["posts"] == 0
         for cell in report["heatmap"]
@@ -381,6 +429,14 @@ def test_secret_file_is_created_at_mode_0600_and_keyring_holds_tokens(tmp_path, 
     assert "123" in file_body
 
 
+def test_chinese_boundary_drops_crossing_fragments():
+    docs = [("a", "特色运营要先写结论"), ("b", "特色运营要再核对一次")]
+    keywords = mine_keywords(docs)
+    flat = {token for tokens in keywords.values() for token in tokens}
+    assert "特运营要" not in flat
+    assert "特色运营" in flat
+
+
 def test_topics_trim_particles_and_cover_kana():
     docs = [("a", "内容运营是增长"), ("b", "内容运营是方法")]
     keywords = mine_keywords(docs)
@@ -432,6 +488,10 @@ def test_cron_exports_variables_and_actions_cache_is_private():
     assert "export XPULSE_CLIENT_ID=" in CRON_ENV_EXAMPLE
     assert "actions/cache@v4" in GHA_WORKFLOW
     assert "private repository" in GHA_WORKFLOW
+    assert "7 days" in GHA_WORKFLOW
+    assert "0 16 * * 4" in GHA_WORKFLOW
+    assert "restore-keys" in GHA_WORKFLOW
+    assert "private_id_set = set(private_ids)" in inspect.getsource(sync_module.sync_account)
 
 
 def test_timezone_warning_when_nothing_is_configured(monkeypatch, capsys, tmp_path):
@@ -495,6 +555,180 @@ def test_llm_prints_the_host_before_sending_and_labels_topics(monkeypatch, capsy
 
 def test_best_times_command_does_not_print_a_markdown_rule():
     assert main(["best-times", "--demo"]) == 0
+
+
+def test_date_only_calendar_day_does_not_shift_weekday(tmp_path):
+    store = Store(tmp_path / "calendar.sqlite3")
+    import_csv(
+        store,
+        FIXTURES / "x-post-analytics.csv",
+        user_id="csv-user",
+        username="csv_creator",
+        tz=ZoneInfo("Asia/Shanghai"),
+        now=NOW,
+    )
+    loaded = {post.id: post for post in store.load_posts("csv-user")}
+    dated = loaded["900000000000000201"]
+    assert dated.calendar_date == "2025-12-03"
+    assert dated.time_precision == "date"
+    assert dated.created_at == datetime(2025, 12, 3, 12, tzinfo=UTC)
+    report = build_report(
+        account=Account(user_id="csv-user", username="csv_creator"),
+        posts=store.load_posts("csv-user"),
+        snapshots=[],
+        tz=ZoneInfo("America/New_York"),
+        now=datetime(2025, 12, 20, tzinfo=UTC),
+        days=30,
+        evidence_days=30,
+        min_posts=1,
+    )
+    row = next(item for item in report["top_posts"] if item["id"] == "900000000000000201")
+    assert row["local_time"] == "2025-12-03"
+    assert "00:00" not in row["local_time"]
+    wednesday = next(item for item in report["weekdays"] if item["label"] == "Wednesday")
+    assert wednesday["posts"] >= 1
+    store.close()
+
+
+def test_user_endpoints_send_only_documented_params():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, dict(request.url.params)))
+        path = request.url.path
+        if path == "/2/users/me" or path.startswith("/2/users/by/username/"):
+            return httpx.Response(200, json={"data": _user()})
+        if path in {"/2/tweets", "/2/posts"}:
+            return httpx.Response(200, json={"data": [_tweet("900000000000000301", "lookup")]})
+        if path.endswith("/tweets"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_tweet("900000000000000301", "timeline")],
+                    "meta": {"result_count": 1, "newest_id": "900000000000000301"},
+                },
+            )
+        return httpx.Response(404, json={"detail": "no"})
+
+    client = XClient(lambda: "token-fixture", transport=httpx.MockTransport(handler))
+    client.get_me()
+    client.get_user_by_username("demo_creator")
+    client.user_posts(USER_ID, max_posts=5)
+    client.lookup_posts(["900000000000000301"], include_private=True)
+    client.lookup_posts(["900000000000000301"], include_private=False)
+    client.close()
+    for path, params in seen:
+        assert query_errors(path, params) == [], (path, params, query_errors(path, params))
+        if path == "/2/users/me" or path.startswith("/2/users/by/username/"):
+            assert params == {"user.fields": USER_FIELDS}
+            assert "tweet.fields" not in params
+            assert "expansions" not in params
+            assert "media.fields" not in params
+    assert any(path == "/2/users/me" for path, _params in seen)
+    assert any(path.startswith("/2/users/by/username/") for path, _params in seen)
+    assert any(path.endswith("/tweets") and path != "/2/tweets" for path, _params in seen)
+    assert any(path == "/2/tweets" for path, _params in seen)
+    rejected = query_errors(
+        "/2/users/me",
+        {
+            "user.fields": USER_FIELDS,
+            "tweet.fields": "id",
+            "expansions": "attachments.media_keys,referenced_tweets.id,author_id",
+        },
+    )
+    assert rejected
+    cleaned = user_query(
+        {
+            "user.fields": USER_FIELDS,
+            "tweet.fields": "id",
+            "expansions": "attachments.media_keys,referenced_tweets.id,author_id",
+        }
+    )
+    assert cleaned == {"user.fields": USER_FIELDS}
+    pinned = user_query({"user.fields": USER_FIELDS, "expansions": "pinned_tweet_id"})
+    assert pinned["expansions"] == "pinned_tweet_id"
+    assert query_errors("/2/users/me", pinned) == []
+
+
+def test_llm_labels_each_post_and_prints_the_request_count(monkeypatch, capsys):
+    monkeypatch.setenv("XPULSE_LLM_API_KEY", "llm-key-fixture")
+    monkeypatch.setenv("XPULSE_LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("XPULSE_LLM_MODEL", "fixture-model")
+    calls = []
+    start = datetime(2026, 6, 1, tzinfo=UTC)
+    end = datetime(2026, 6, 8, tzinfo=UTC)
+    posts = [
+        Post(
+            id=f"90000000000000{index:04d}",
+            user_id=USER_ID,
+            text=f"synthetic note {index}",
+            created_at=datetime(2026, 6, 2, tzinfo=UTC),
+        )
+        for index in range(21)
+    ]
+    posts.append(
+        Post(
+            id="900000000000000099",
+            user_id=USER_ID,
+            text="outside the period",
+            created_at=datetime(2026, 5, 1, tzinfo=UTC),
+        )
+    )
+    report = {
+        "demo": True,
+        "period": {"start": start.isoformat(), "end": end.isoformat()},
+        "top_posts": [
+            {
+                "id": posts[0].id,
+                "text": posts[0].text,
+                "keywords": [],
+                "labels": [],
+                "local_time": "2026-06-02",
+                "impressions": 10,
+                "engagement_rate": 0.1,
+                "imp_per_1k": 1,
+            }
+        ],
+        "outliers": [],
+        "formats": [],
+        "topics": [],
+        "recommendations": [],
+        "summary": {},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content.decode()))
+        user = calls[-1]["messages"][1]["content"]
+        parsed = json.loads(user) if user.startswith("{") else {}
+        if "posts" in parsed:
+            content = json.dumps(
+                {
+                    "labels": [
+                        {"id": item["id"], "label": "Weekly notes"} for item in parsed["posts"]
+                    ]
+                }
+            )
+        else:
+            content = '{"topics":[],"patterns":["Notes traveled."],"experiments":[]}'
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    enriched = enrich_report(report, posts=posts, transport=httpx.MockTransport(handler))
+    err = capsys.readouterr().err
+    assert "llm.example" in err
+    assert "fixture-model" in err
+    assert "XPULSE_LLM_API_KEY" in err
+    assert "21 post" in err
+    assert "2 batch" in err
+    assert "3 request" in err
+    assert "llm-key-fixture" not in err
+    assert len(calls) == 3
+    assert not calls[0]["messages"][1]["content"].startswith("{")
+    labeled = {row["id"] for row in enriched["post_labels"]}
+    assert posts[0].id in labeled
+    assert posts[20].id in labeled
+    assert "900000000000000099" not in labeled
+    assert len(labeled) == 21
+    assert report["top_posts"][0]["llm_label"] == "Weekly notes"
 
 
 def _user() -> dict:

@@ -61,10 +61,15 @@ GHA_WORKFLOW = """name: xpulse weekly report
 # because X rotates refresh tokens and this workflow cannot write the new token back.
 # actions/cache keeps the SQLite file, so since_id, follower snapshots, and the
 # previous period survive from one Monday to the next. A fresh runner would not.
+# GitHub evicts a cache that has not been accessed for 7 days. A Monday-only
+# job sits on that boundary, so this workflow also runs on Thursday, restores
+# the cache, and saves it again under a new key. That access keeps the database
+# inside the 7-day window. restore-keys still finds the newest Monday or Thursday save.
 
 on:
   schedule:
-    - cron: "0 16 * * 1" # Monday 16:00 UTC. Change it to your morning.
+    - cron: "0 16 * * 1" # Monday 16:00 UTC. The weekly report.
+    - cron: "0 16 * * 4" # Thursday 16:00 UTC. Touch the cache before the 7-day eviction.
   workflow_dispatch:
 
 jobs:
@@ -85,6 +90,7 @@ jobs:
       - name: Install xpulse from this checkout
         run: python -m pip install .
       - name: Sync and write the weekly report
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 16 * * 1'
         env:
           XPULSE_BEARER_TOKEN: ${{ secrets.XPULSE_BEARER_TOKEN }}
           XPULSE_USERNAME: ${{ secrets.XPULSE_USERNAME }}
@@ -92,7 +98,16 @@ jobs:
         run: |
           xpulse sync --username "$XPULSE_USERNAME"
           xpulse report --weekly --output report
+      - name: Touch the database so the cache is not evicted
+        if: github.event.schedule == '0 16 * * 4'
+        run: |
+          if [ ! -s "$HOME/.local/share/xpulse/xpulse.sqlite3" ]; then
+            echo "No database in the cache yet. The next Monday run syncs from scratch."
+            exit 0
+          fi
+          echo "Restored the database. Saving it again keeps it inside the 7-day cache window."
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 16 * * 1'
         with:
           name: xpulse-weekly
           path: report/
@@ -124,7 +139,10 @@ job can save the new one. A GitHub-hosted runner cannot.
    refresh token in a hosted workflow unless you have a separate way to store
    the rotated token. Keep the repository private: the artifact contains post
    text. The workflow caches ~/.local/share/xpulse so the database, since_id,
-   and follower snapshots survive between runs.
+   and follower snapshots survive between runs. GitHub drops a cache that is
+   unused for 7 days, so the example also runs on Thursday and saves the
+   database again. The key includes the run id, and restore-keys finds the
+   newest save for this repository.
 
 --- ~/.config/xpulse/cron.env.example ---
 {CRON_ENV_EXAMPLE}

@@ -65,6 +65,26 @@ def to_utc_iso(value: datetime) -> str:
     return value.isoformat()
 
 
+def calendar_day(value: str) -> str | None:
+    """Return YYYY-MM-DD when the source is a calendar day with no clock time."""
+    text = value.strip()
+    exported = _parse_export_date(text)
+    if exported is not None:
+        parsed, precision = exported
+        if precision != "date":
+            return None
+        return f"{parsed.year:04d}-{parsed.month:02d}-{parsed.day:02d}"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return text
+    if re.fullmatch(r"\d{4}/\d{2}/\d{2}", text):
+        year, month, day = (int(part) for part in text.split("/"))
+        return f"{year:04d}-{month:02d}-{day:02d}"
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", text):
+        month, day, year = (int(part) for part in text.split("/"))
+        return f"{year:04d}-{month:02d}-{day:02d}"
+    return None
+
+
 def parse_datetime(value: str, *, tz: ZoneInfo | None = None) -> datetime:
     """Parse an API, CSV, or ISO timestamp. Naive values use `tz` or UTC."""
     parsed, _precision = parse_timestamp(value, tz=tz)

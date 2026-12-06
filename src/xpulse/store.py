@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS posts (
     is_retweet INTEGER NOT NULL DEFAULT 0,
     time_precision TEXT NOT NULL DEFAULT 'datetime',
     new_follows INTEGER,
+    calendar_date TEXT,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_posts_user_created ON posts(user_id, created_at);
@@ -92,7 +93,7 @@ CREATE TABLE IF NOT EXISTS account_daily (
 );
 """
 
-USER_VERSION = 2
+USER_VERSION = 3
 
 
 def _dumps(value) -> str:
@@ -158,6 +159,8 @@ class Store:
             )
         if "new_follows" not in post_cols:
             self.conn.execute("ALTER TABLE posts ADD COLUMN new_follows INTEGER")
+        if "calendar_date" not in post_cols:
+            self.conn.execute("ALTER TABLE posts ADD COLUMN calendar_date TEXT")
         daily_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(account_daily)")}
         if "new_follows" not in daily_cols:
             self.conn.execute("ALTER TABLE account_daily ADD COLUMN new_follows INTEGER")
@@ -271,8 +274,8 @@ class Store:
             INSERT INTO posts(
                 id, user_id, text, note_text, created_at, conversation_id, in_reply_to_user_id,
                 lang, refs_json, hashtags_json, urls_json, mentions_json, media_json, permalink,
-                source, is_retweet, time_precision, new_follows, updated_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source, is_retweet, time_precision, new_follows, calendar_date, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 text = CASE WHEN excluded.text != '' THEN excluded.text ELSE posts.text END,
                 note_text = COALESCE(excluded.note_text, posts.note_text),
@@ -300,6 +303,11 @@ class Store:
                 END,
                 is_retweet = excluded.is_retweet,
                 new_follows = COALESCE(excluded.new_follows, posts.new_follows),
+                calendar_date = CASE
+                    WHEN excluded.time_precision = 'date' AND posts.time_precision = 'datetime'
+                    THEN posts.calendar_date
+                    ELSE COALESCE(excluded.calendar_date, posts.calendar_date)
+                END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -321,6 +329,7 @@ class Store:
                 1 if post.is_retweet else 0,
                 post.time_precision if post.time_precision in {"date", "datetime"} else "datetime",
                 post.new_follows,
+                post.calendar_date,
                 to_utc_iso(post.metrics.captured_at if post.metrics else post.created_at),
             ),
         )
@@ -535,6 +544,7 @@ def _post_from_row(row, latest: Metric | None, history: list[Metric]) -> Post:
         is_retweet=bool(row["is_retweet"]),
         time_precision=row["time_precision"] or "datetime",
         new_follows=row["new_follows"],
+        calendar_date=row["calendar_date"],
         metrics=latest,
         history=list(history),
     )

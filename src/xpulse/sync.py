@@ -101,11 +101,12 @@ def sync_account(
     # Private fields only for posts under 30 days, including ones just fetched
     # (the timeline itself never asks for those fields).
     private_ids = young_ids if include_private else []
+    private_id_set = set(private_ids)
     refresh_cutoff = moment - timedelta(days=refresh_days)
     refresh_ids = [
         post_id
         for post_id in store.post_ids_created_since(account.user_id, refresh_cutoff)
-        if post_id not in fresh_ids and post_id not in private_ids
+        if post_id not in fresh_ids and post_id not in private_id_set
     ]
     refreshed = 0
     with store.transaction():

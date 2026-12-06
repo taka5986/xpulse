@@ -63,6 +63,120 @@ POST_EXPANSIONS = "attachments.media_keys,referenced_posts,author_id,in_reply_to
 MEDIA_FIELDS = "media_key,type,url,preview_image_url,duration_ms,alt_text,public_metrics"
 USER_FIELDS = "id,name,username,created_at,public_metrics,description"
 
+# Documented X API v2 query parameters. User lookups accept user.fields and,
+# optionally, expansions=pinned_tweet_id. They do not accept tweet expansions.
+USER_QUERY_KEYS = frozenset({"user.fields", "expansions"})
+USER_FIELD_VALUES = frozenset(
+    {
+        "affiliation",
+        "connection_status",
+        "created_at",
+        "description",
+        "entities",
+        "id",
+        "location",
+        "most_recent_tweet_id",
+        "name",
+        "pinned_tweet_id",
+        "profile_banner_url",
+        "profile_image_url",
+        "protected",
+        "public_metrics",
+        "receives_your_dm",
+        "subscription_type",
+        "url",
+        "username",
+        "verified",
+        "verified_type",
+        "withheld",
+    }
+)
+USER_EXPANSION_VALUES = frozenset({"pinned_tweet_id"})
+TIMELINE_QUERY_KEYS = frozenset(
+    {
+        "end_time",
+        "exclude",
+        "expansions",
+        "max_results",
+        "media.fields",
+        "pagination_token",
+        "place.fields",
+        "poll.fields",
+        "since_id",
+        "start_time",
+        "tweet.fields",
+        "until_id",
+        "user.fields",
+    }
+)
+LOOKUP_QUERY_KEYS = frozenset(
+    {
+        "ids",
+        "expansions",
+        "media.fields",
+        "place.fields",
+        "poll.fields",
+        "tweet.fields",
+        "user.fields",
+    }
+)
+TWEET_FIELD_VALUES = frozenset(
+    {
+        "attachments",
+        "author_id",
+        "context_annotations",
+        "conversation_id",
+        "created_at",
+        "display_text_range",
+        "edit_controls",
+        "edit_history_tweet_ids",
+        "entities",
+        "geo",
+        "id",
+        "in_reply_to_user_id",
+        "lang",
+        "non_public_metrics",
+        "note_tweet",
+        "organic_metrics",
+        "possibly_sensitive",
+        "promoted_metrics",
+        "public_metrics",
+        "referenced_tweets",
+        "reply_settings",
+        "source",
+        "text",
+        "withheld",
+    }
+)
+TWEET_EXPANSION_VALUES = frozenset(
+    {
+        "attachments.media_keys",
+        "attachments.poll_ids",
+        "author_id",
+        "edit_history_tweet_ids",
+        "entities.mentions.username",
+        "geo.place_id",
+        "in_reply_to_user_id",
+        "referenced_tweets.id",
+        "referenced_tweets.id.author_id",
+    }
+)
+MEDIA_FIELD_VALUES = frozenset(
+    {
+        "alt_text",
+        "duration_ms",
+        "height",
+        "media_key",
+        "preview_image_url",
+        "public_metrics",
+        "type",
+        "url",
+        "variants",
+        "width",
+    }
+)
+EXCLUDE_VALUES = frozenset({"replies", "retweets"})
+
 
 @dataclass
 class FieldProfile:
@@ -129,7 +243,9 @@ class XClient:
         self.close()
 
     def get_me(self) -> tuple:
-        body = self._get_json("/2/users/me", {"user.fields": USER_FIELDS}, private=False)
+        body = self._get_json(
+            "/2/users/me", {"user.fields": USER_FIELDS}, private=False, kind="user"
+        )
         return parse_user(body)
 
     def get_user_by_username(self, username: str) -> tuple:
@@ -137,7 +253,7 @@ class XClient:
         if not cleaned or "/" in cleaned or " " in cleaned:
             raise ApiError("Username must be a single handle without spaces.")
         path = "/2/users/by/username/" + quote(cleaned, safe="")
-        body = self._get_json(path, {"user.fields": USER_FIELDS}, private=False)
+        body = self._get_json(path, {"user.fields": USER_FIELDS}, private=False, kind="user")
         return parse_user(body)
 
     def user_posts(
@@ -271,7 +387,20 @@ class XClient:
                 raise
         raise last_error or ApiError("X API request failed.")
 
-    def _get_json(self, path: str, params: dict, *, private: bool) -> dict:
+    def _get_json(self, path: str, params: dict, *, private: bool, kind: str = "tweet") -> dict:
+        if kind == "user":
+            response = self._send(path, user_query(params))
+            if response.status_code >= 400:
+                raise ApiError(redact(_error_message(response)), status=response.status_code)
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise ApiError(
+                    "X API returned a response that was not JSON.", status=response.status_code
+                ) from exc
+            if not isinstance(body, dict):
+                raise ApiError("X API returned an unexpected payload.", status=response.status_code)
+            return body
         original = dict(params)
         private_now = private and self.allow_private
         switched_profile = False
@@ -423,6 +552,71 @@ def _retry_delay(response: httpx.Response, attempt: int, now: float) -> float:
         except ValueError:
             pass
     return float(min(2**attempt, 60))
+
+
+def user_query(params: dict) -> dict:
+    """Parameters that /2/users/me and /2/users/by/username accept.
+
+    Tweet expansions are not included. The only optional expansion is
+    ``pinned_tweet_id``, and only when the caller asked for it.
+    """
+    query = {"user.fields": params.get("user.fields") or USER_FIELDS}
+    if params.get("expansions") == "pinned_tweet_id":
+        query["expansions"] = "pinned_tweet_id"
+    return query
+
+
+def endpoint_kind(path: str) -> str:
+    if path == "/2/users/me" or path.startswith("/2/users/by/username/"):
+        return "user"
+    if path in {"/2/tweets", "/2/posts"}:
+        return "lookup"
+    return "timeline"
+
+
+def query_errors(path: str, params: dict) -> list[str]:
+    """Names of query values that the documented X API v2 endpoint does not allow."""
+    kind = endpoint_kind(path)
+    errors: list[str] = []
+    keys = set(params)
+    if kind == "user":
+        extra = keys - USER_QUERY_KEYS
+        if extra:
+            errors.append("user endpoint params: " + ",".join(sorted(extra)))
+        errors.extend(_csv_errors("user.fields", params.get("user.fields"), USER_FIELD_VALUES))
+        expansion = params.get("expansions")
+        if expansion:
+            errors.extend(_csv_errors("expansions", expansion, USER_EXPANSION_VALUES))
+        return errors
+    allowed_keys = LOOKUP_QUERY_KEYS if kind == "lookup" else TIMELINE_QUERY_KEYS
+    extra = keys - allowed_keys
+    if extra:
+        errors.append(f"{kind} params: " + ",".join(sorted(extra)))
+    errors.extend(_csv_errors("tweet.fields", params.get("tweet.fields"), TWEET_FIELD_VALUES))
+    errors.extend(_csv_errors("expansions", params.get("expansions"), TWEET_EXPANSION_VALUES))
+    errors.extend(_csv_errors("media.fields", params.get("media.fields"), MEDIA_FIELD_VALUES))
+    errors.extend(_csv_errors("user.fields", params.get("user.fields"), USER_FIELD_VALUES))
+    errors.extend(_csv_errors("exclude", params.get("exclude"), EXCLUDE_VALUES))
+    if "max_results" in params:
+        try:
+            count = int(params["max_results"])
+        except (TypeError, ValueError):
+            errors.append("max_results is not an integer")
+        else:
+            if count < 5 or count > 100:
+                errors.append("max_results must be from 5 to 100")
+    if kind == "lookup" and not params.get("ids"):
+        errors.append("lookup requires ids")
+    return errors
+
+
+def _csv_errors(name: str, value: str | None, allowed: frozenset[str]) -> list[str]:
+    if not value:
+        return []
+    bad = [item for item in value.split(",") if item and item not in allowed]
+    if not bad:
+        return []
+    return [f"{name}: " + ",".join(bad)]
 
 
 def _invalid_field_request(response: httpx.Response) -> bool:

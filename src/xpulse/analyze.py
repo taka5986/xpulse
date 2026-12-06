@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from xpulse import __version__
@@ -92,12 +92,21 @@ def prepare_posts(posts: list[Post], snapshots: list[FollowerSnapshot], tz: Zone
         post.followers = followers
         post.followers_approximate = approximate
         post.imp_per_1k = None
-        if post.impressions is not None and post.followers:
+        # Approximate counts (before the first exact snapshot, including a
+        # reconstructed daily series) stay on the post for display and stay
+        # out of the per-follower score.
+        if post.impressions is not None and post.followers and not approximate:
             post.imp_per_1k = post.impressions / post.followers * 1000
-        local = ensure_aware(post.created_at).astimezone(tz)
-        post.local_dow = local.weekday()
-        # A date-only export has no clock time. Hour 0 would be a fiction.
-        post.local_hour = None if post.time_precision == "date" else local.hour
+        if post.calendar_date:
+            post.local_dow = date.fromisoformat(post.calendar_date).weekday()
+            post.local_hour = None
+        elif post.time_precision == "date":
+            post.local_dow = ensure_aware(post.created_at).date().weekday()
+            post.local_hour = None
+        else:
+            local = ensure_aware(post.created_at).astimezone(tz)
+            post.local_dow = local.weekday()
+            post.local_hour = local.hour
 
 
 def build_report(
@@ -124,21 +133,33 @@ def build_report(
     prev_start = period_start - timedelta(days=days)
     evidence_start = moment - timedelta(days=evidence_days)
     usable = [post for post in posts if "retweet" not in post.labels and not post.is_retweet]
-    period_posts = _between(usable, period_start, end)
-    previous_posts = _between(usable, prev_start, period_start)
-    evidence_posts = _between(usable, evidence_start, end)
+    period_posts = _between(usable, period_start, end, tz)
+    previous_posts = _between(usable, prev_start, period_start, tz)
+    evidence_posts = _between(usable, evidence_start, end, tz)
     # Patterns ignore posts that are still accumulating impressions.
     pattern_posts = [post for post in evidence_posts if not post.immature]
     originals = [post for post in pattern_posts if "reply" not in post.labels]
     timed = [post for post in originals if post.local_hour is not None]
     basis = _choose_basis(timed or originals or pattern_posts)
     summary = _summarize(period_posts, snapshots, period_start, end)
-    summary["immature_posts"] = sum(1 for post in period_posts if post.immature)
-    summary["mature_impressions"] = total(
-        [post.impressions for post in period_posts if not post.immature]
-    )
-    summary["date_only_posts"] = sum(1 for post in period_posts if post.time_precision == "date")
     previous = _summarize(previous_posts, snapshots, prev_start, period_start)
+    # Age-matched windows: drop the last 48 hours of each period so a post that
+    # is still accumulating is not compared with a week that has finished.
+    current_fair = [post for post in period_posts if not post.immature]
+    previous_fair = _between(usable, prev_start, period_start - MATURE_AFTER, tz)
+    fair_now = _summarize(current_fair, snapshots, period_start, moment - MATURE_AFTER)
+    fair_prev = _summarize(previous_fair, snapshots, prev_start, period_start - MATURE_AFTER)
+    summary["immature_posts"] = sum(1 for post in period_posts if post.immature)
+    summary["mature_posts"] = fair_now["posts"]
+    summary["mature_impressions"] = fair_now["impressions"]
+    summary["mature_engagements"] = fair_now["engagements"]
+    summary["mature_engagement_rate"] = fair_now["engagement_rate"]
+    summary["date_only_posts"] = sum(1 for post in period_posts if post.time_precision == "date")
+    previous["immature_posts"] = max(0, len(previous_posts) - len(previous_fair))
+    previous["mature_posts"] = fair_prev["posts"]
+    previous["mature_impressions"] = fair_prev["impressions"]
+    previous["mature_engagements"] = fair_prev["engagements"]
+    previous["mature_engagement_rate"] = fair_prev["engagement_rate"]
     cells = _heatmap(timed, basis)
     overall = median([_score(post, basis) for post in timed])
     for cell in cells:
@@ -193,11 +214,12 @@ def build_report(
     derived_days = sum(1 for item in snapshots if item.source == "derived")
     if approximate:
         basis_note = (
-            f"{approximate} scored posts use an approximate follower count. "
-            "Posts from before the first snapshot reuse that earliest count."
+            f"{approximate} posts are from before an exact follower snapshot. "
+            "Their follower counts are approximate and are left out of per-follower scores, "
+            "so an old post is not ranked against a later follower count."
         )
         if derived_days:
-            basis_note += f" {derived_days} earlier days were reconstructed from New follows and Unfollows in the CSV, and those counts are approximate too."
+            basis_note += f" {derived_days} earlier days were reconstructed from New follows and Unfollows in the CSV."
     elif basis == "impressions_per_1k_followers":
         basis_note = "Follower counts come from snapshots taken at or before each post."
     else:
@@ -281,16 +303,22 @@ def build_comparison(
     def side(window: tuple[datetime, datetime, str]) -> dict:
         start, end, label = window
         _mark_immature(usable, end)
-        chosen = _between(usable, start, end)
+        chosen = _between(usable, start, end, tz)
         mature = [post for post in chosen if not post.immature]
         originals = [
             post for post in mature if "reply" not in post.labels and post.local_hour is not None
         ]
         basis = _choose_basis(originals or mature or chosen)
         summary = _summarize(chosen, snapshots, start, end)
-        summary["mature_impressions"] = total(
-            [post.impressions for post in chosen if not post.immature]
+        summary["mature_impressions"] = total([post.impressions for post in mature])
+        summary["mature_posts"] = len(mature)
+        summary["mature_engagements"] = total([post.engagements for post in mature])
+        summary["mature_engagement_rate"] = (
+            summary["mature_engagements"] / summary["mature_impressions"]
+            if summary["mature_impressions"]
+            else None
         )
+        summary["immature_posts"] = sum(1 for post in chosen if post.immature)
         formats = _group_table(
             mature or chosen, basis, lambda post: post.labels, FORMAT_LABELS, "format"
         )
@@ -360,15 +388,35 @@ def rank_posts(
     return [_post_row(post, tz) for post in pool[:limit]]
 
 
-def _between(posts: list[Post], start: datetime, end: datetime) -> list[Post]:
-    return [post for post in posts if start <= ensure_aware(post.created_at) < end]
+def _between(
+    posts: list[Post], start: datetime, end: datetime, tz: ZoneInfo | None = None
+) -> list[Post]:
+    chosen = []
+    start_local = ensure_aware(start).astimezone(tz) if tz is not None else None
+    end_local = ensure_aware(end).astimezone(tz) if tz is not None else None
+    for post in posts:
+        if (
+            post.calendar_date
+            and start_local is not None
+            and end_local is not None
+            and tz is not None
+        ):
+            day = date.fromisoformat(post.calendar_date)
+            day_start = datetime(day.year, day.month, day.day, tzinfo=tz)
+            day_end = day_start + timedelta(days=1)
+            if day_start < end_local and start_local < day_end:
+                chosen.append(post)
+            continue
+        if start <= ensure_aware(post.created_at) < end:
+            chosen.append(post)
+    return chosen
 
 
 def _followers_asof(snapshots: list[FollowerSnapshot], moment: datetime) -> tuple[int | None, bool]:
     """Return (count, approximate).
 
     Posts from before the first snapshot reuse that earliest count and are
-    marked approximate, so a 3,200-post backfill can still be scored per follower.
+    marked approximate. Those counts are not used as per-follower scores.
     """
     found = None
     approximate = False
@@ -586,7 +634,27 @@ def _deltas(current: dict, previous: dict) -> dict:
         "median_imp_per_1k_pct": pct("median_imp_per_1k"),
         "follower_change": current.get("follower_change"),
         "previous_follower_change": previous.get("follower_change"),
+        "mature_posts": (current.get("mature_posts") or 0) - (previous.get("mature_posts") or 0),
+        "mature_impressions_pct": _pct(
+            current.get("mature_impressions"), previous.get("mature_impressions")
+        ),
+        "mature_engagement_rate_points": _rate_points(
+            current.get("mature_engagement_rate"), previous.get("mature_engagement_rate")
+        ),
+        "comparison": "posts at least 48 hours old in each window",
     }
+
+
+def _pct(left, right) -> float | None:
+    if left is None or right in (None, 0):
+        return None
+    return left / right - 1
+
+
+def _rate_points(left, right) -> float | None:
+    if left is None or right is None:
+        return None
+    return left - right
 
 
 def _heatmap(posts: list[Post], basis: str) -> list[dict]:
@@ -835,12 +903,21 @@ def _sorted_by_impressions(posts: list[Post]) -> list[Post]:
     )
 
 
+def display_time(post: Post, tz: ZoneInfo) -> str:
+    """Date only when the source had no clock. A 00:00 label would be invented."""
+    if post.time_precision == "date":
+        if post.calendar_date:
+            return post.calendar_date
+        return ensure_aware(post.created_at).date().isoformat()
+    return format_local(post.created_at, tz)
+
+
 def _post_row(post: Post, tz: ZoneInfo, *, outlier: bool = False, z: float | None = None) -> dict:
     metric = post.metrics
     return {
         "id": post.id,
         "created_at": to_utc_iso(post.created_at),
-        "local_time": format_local(post.created_at, tz),
+        "local_time": display_time(post, tz),
         "text": _preview(post.display_text, 220),
         "labels": list(post.labels),
         "primary_format": post.primary_format,
@@ -1019,7 +1096,7 @@ def _attribution(posts, snapshots, start, end, tz: ZoneInfo) -> dict:
                 "text": _preview(post.display_text, 140),
                 "attributed_followers": value,
                 "impressions": post.impressions,
-                "local_time": format_local(post.created_at, tz),
+                "local_time": display_time(post, tz),
             }
         )
     windows.sort(key=lambda item: item["delta"], reverse=True)
@@ -1478,7 +1555,8 @@ def _caveats(
     notes.append(
         "Hour and time-of-day stats use original posts with a real clock time, at least 48 hours old. "
         "Replies are excluded. Date-only CSV rows stay in day-of-week stats and out of the hour heatmap. "
-        "Posts younger than 48 hours stay in the period totals and out of timing, format, topic, and outlier patterns."
+        "Posts younger than 48 hours stay in the period totals and out of timing, format, topic, and outlier patterns. "
+        "The impressions and engagement-rate change compares posts that were at least 48 hours old in each window."
     )
     notes.append(
         "Day-and-hour cells are exploratory. Recommendations use hour-of-day and day-of-week, which have more posts behind each number."
@@ -1501,7 +1579,7 @@ def _definitions() -> dict:
     return {
         "engagements": "likes + reposts + replies + quotes + bookmarks, when those counts exist",
         "engagement_rate": "engagements divided by impressions",
-        "impressions_per_1k_followers": "impressions / follower snapshot at or before the post * 1000",
+        "impressions_per_1k_followers": "impressions / follower snapshot at or before the post * 1000. Approximate counts from before the first exact snapshot are excluded",
         "impressions_per_follower": "total impressions in the period divided by followers at the end of the period",
         "original_post": "a non-repost that is not a reply to someone else; threads count as original",
         "length": "Unicode code points in the full text, using note text when the post is longer than the truncated text field",

@@ -1,8 +1,10 @@
 """Hashtags and keyword clusters for English and Chinese text.
 
-Chinese text is segmented with character n-grams rather than a dictionary, so
-the package does not need a segmentation dependency. N-grams that are only
-pieces of a longer repeated phrase are dropped.
+Chinese is segmented with a boundary score: a span is kept when the characters
+inside it stick together more than they stick to the characters on either side,
+and function characters split a run. Sliding windows that cross a boundary,
+such as 特运营要, are dropped. If jieba is installed it is used instead; it is
+an optional extra, not a dependency.
 """
 
 from __future__ import annotations
@@ -106,6 +108,9 @@ ENGLISH_STOP = {
 
 # Particles that show up as tails of a character gram, not as a topic.
 _EDGE = set("的了是在和与或及把被对从到让还很但而也就都这那")
+# Function characters that break a Chinese run. 要 is included so 特运营要
+# cannot survive as a topic fragment.
+_FUNCTION = _EDGE | set("要会能吗呢吧啊个为以并其所之等来去又才更最太非未没别给向往")
 
 CHINESE_STOP = {
     "的",
@@ -202,33 +207,139 @@ def _trim_edges(token: str) -> str:
     return token[start:end]
 
 
-def _candidates(text: str) -> set[str]:
+def _clean_text(text: str) -> str:
     cleaned = URL_RE.sub(" ", text or "")
     cleaned = MENTION_RE.sub(" ", cleaned)
-    cleaned = HASHTAG_RE.sub(" ", cleaned)
+    return HASHTAG_RE.sub(" ", cleaned)
+
+
+def _english_tokens(text: str) -> set[str]:
     found: set[str] = set()
-    for word in WORD_RE.findall(cleaned):
+    for word in WORD_RE.findall(text):
         token = word.lower().strip("'")
         if len(token) >= 3 and token not in ENGLISH_STOP:
             found.add(token)
-    for run in CJK_RE.findall(cleaned):
+    return found
+
+
+def _jieba_words(text: str) -> list[str] | None:
+    try:
+        import jieba
+    except ImportError:
+        return None
+    words = []
+    for word in jieba.cut(text, cut_all=False):
+        token = _trim_edges(str(word).strip())
+        if _is_cjk(token) and 2 <= len(token) <= 8 and token not in CHINESE_STOP:
+            words.append(token)
+    return words
+
+
+def _assoc(left: str, right: str, unigrams: Counter[str], bigrams: Counter[str]) -> float:
+    if unigrams[left] == 0:
+        return 0.0
+    return bigrams[left + right] / unigrams[left]
+
+
+def _boundary_score(
+    run: str, start: int, end: int, unigrams: Counter[str], bigrams: Counter[str]
+) -> float:
+    """Positive when the span is tighter inside than across its edges."""
+    gram = run[start:end]
+    if len(gram) < 2:
+        return 0.0
+    internal = [
+        _assoc(gram[index], gram[index + 1], unigrams, bigrams) for index in range(len(gram) - 1)
+    ]
+    cohesion = sum(internal) / len(internal)
+    left = _assoc(run[start - 1], gram[0], unigrams, bigrams) if start else 0.0
+    right = _assoc(gram[-1], run[end], unigrams, bigrams) if end < len(run) else 0.0
+    return cohesion - max(left, right)
+
+
+def _cjk_counts(texts: list[str]) -> tuple[Counter[str], Counter[str]]:
+    unigrams: Counter[str] = Counter()
+    bigrams: Counter[str] = Counter()
+    for text in texts:
+        for run in CJK_RE.findall(_clean_text(text)):
+            unigrams.update(run)
+            for index in range(len(run) - 1):
+                bigrams[run[index : index + 2]] += 1
+    return unigrams, bigrams
+
+
+def _segment_run(run: str, unigrams: Counter[str], bigrams: Counter[str]) -> list[str]:
+    pieces: list[str] = []
+    buffer: list[str] = []
+    for char in run:
+        if char in _FUNCTION:
+            if buffer:
+                pieces.append("".join(buffer))
+                buffer = []
+        else:
+            buffer.append(char)
+    if buffer:
+        pieces.append("".join(buffer))
+    words: list[str] = []
+    for piece in pieces:
+        if len(piece) < 2:
+            continue
+        if len(piece) <= 4:
+            words.append(piece)
+            continue
+        cuts = [0]
+        for index in range(1, len(piece)):
+            link = _assoc(piece[index - 1], piece[index], unigrams, bigrams)
+            previous = (
+                _assoc(piece[index - 2], piece[index - 1], unigrams, bigrams)
+                if index >= 2
+                else link
+            )
+            following = (
+                _assoc(piece[index], piece[index + 1], unigrams, bigrams)
+                if index + 1 < len(piece)
+                else link
+            )
+            if link + 0.15 < previous and link + 0.15 < following:
+                cuts.append(index)
+        cuts.append(len(piece))
+        for left, right in zip(cuts, cuts[1:], strict=False):
+            if right - left >= 2:
+                words.append(piece[left:right])
+        for size in (2, 3, 4):
+            if len(piece) < size:
+                continue
+            for index in range(0, len(piece) - size + 1):
+                if _boundary_score(piece, index, index + size, unigrams, bigrams) >= 0.2:
+                    words.append(piece[index : index + size])
+    return words
+
+
+def _cjk_tokens(text: str, unigrams: Counter[str], bigrams: Counter[str]) -> set[str]:
+    jieba_words = _jieba_words(text)
+    if jieba_words is not None:
+        return set(jieba_words)
+    found: set[str] = set()
+    for run in CJK_RE.findall(text):
         if run in CHINESE_STOP:
             continue
-        # Keep a repeated sentence (or its opening) as one phrase, plus short
-        # grams so a word that also appears inside other sentences can surface.
+        for word in _segment_run(run, unigrams, bigrams):
+            token = _trim_edges(word)
+            if len(token) >= 2 and token not in CHINESE_STOP:
+                found.add(token)
         phrase = _trim_edges(run)
-        if 2 <= len(phrase) <= 18:
+        if (
+            2 <= len(phrase) <= 8
+            and phrase not in CHINESE_STOP
+            and not any(char in _FUNCTION for char in phrase)
+        ):
             found.add(phrase)
-        elif len(phrase) > 18:
-            found.add(phrase[:12])
-        for size in (2, 3, 4):
-            if len(run) < size:
-                continue
-            for index in range(0, len(run) - size + 1):
-                gram = _trim_edges(run[index : index + size])
-                if len(gram) >= 2 and gram not in CHINESE_STOP:
-                    found.add(gram)
     return found
+
+
+def _candidates(text: str, unigrams: Counter[str], bigrams: Counter[str]) -> set[str]:
+    cleaned = _clean_text(text)
+    return _english_tokens(cleaned) | _cjk_tokens(cleaned, unigrams, bigrams)
 
 
 def mine_keywords(documents: list[tuple[str, str]]) -> dict[str, list[str]]:
@@ -237,7 +348,8 @@ def mine_keywords(documents: list[tuple[str, str]]) -> dict[str, list[str]]:
     `documents` is a list of `(id, text)` pairs. Keywords must occur in at least
     two documents when the corpus has eight or more texts.
     """
-    per_doc = {doc_id: _candidates(text) for doc_id, text in documents}
+    unigrams, bigrams = _cjk_counts([text for _doc_id, text in documents])
+    per_doc = {doc_id: _candidates(text, unigrams, bigrams) for doc_id, text in documents}
     counts: Counter[str] = Counter()
     for tokens in per_doc.values():
         counts.update(tokens)

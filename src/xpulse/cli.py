@@ -170,7 +170,10 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument(
         "--llm",
         action="store_true",
-        help="Opt in to a language-model summary. Sends post text to your API.",
+        help=(
+            "Opt in to a language-model summary and per-post labels. "
+            "Prints the host, model, and request count, then sends post text to your API."
+        ),
     )
     report.set_defaults(func=cmd_report)
 
@@ -450,7 +453,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             account_daily=store.account_daily(user_id),
         )
     if args.llm:
-        report["llm"] = enrich_report(report)
+        report["llm"] = enrich_report(report, posts=posts)
     paths = write_report(report, output, args.format)
     print(terminal_summary(report))
     print("Wrote:")

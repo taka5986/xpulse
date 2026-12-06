@@ -17,7 +17,7 @@ from xpulse.errors import XPulseError
 from xpulse.models import Account, Metric, Post
 from xpulse.parse import is_external_url
 from xpulse.store import Store
-from xpulse.timeutil import parse_timestamp
+from xpulse.timeutil import calendar_day, parse_timestamp
 from xpulse.topics import extract_hashtags
 
 _ALIASES = {
@@ -105,6 +105,12 @@ def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: dateti
             skipped += 1
             first_bad = first_bad or raw_time
             continue
+        calendar = calendar_day(raw_time) if precision == "date" else None
+        if calendar:
+            year, month, day = (int(part) for part in calendar.split("-"))
+            # Noon UTC stays on this calendar day from UTC-12 through UTC+12.
+            # Display and weekday read calendar_date, not this clock time.
+            created = datetime(year, month, day, 12, 0, tzinfo=timezone.utc)
         text = _cell(row, columns, "text") or ""
         urls = [
             match
@@ -125,6 +131,7 @@ def _import_posts(store, rows, columns, *, user_id: str, tz, captured_at: dateti
             is_retweet=text.startswith("RT @"),
             time_precision=precision,
             new_follows=_number(_cell(row, columns, "new_follows")),
+            calendar_date=calendar,
             metrics=Metric(
                 captured_at=captured_at,
                 impressions=_number(_cell(row, columns, "impressions")),
@@ -174,11 +181,13 @@ def _import_daily(store, rows, columns, *, user_id: str, tz) -> dict:
             skipped += 1
             first_bad = first_bad or raw_time
             continue
-        day = (
-            created.astimezone(tz).date().isoformat()
-            if tz is not None
-            else created.date().isoformat()
-        )
+        day = calendar_day(raw_time)
+        if day is None:
+            day = (
+                created.astimezone(tz).date().isoformat()
+                if tz is not None
+                else created.date().isoformat()
+            )
         store.upsert_account_daily(
             user_id=user_id,
             day=day,

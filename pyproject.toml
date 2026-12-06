@@ -28,6 +28,7 @@ dependencies = ["httpx>=0.27"]
 [project.optional-dependencies]
 dev = ["pytest>=8.2", "ruff==0.17.6"]
 keyring = ["keyring>=25"]
+topics = ["jieba>=0.42"]
 
 [project.urls]
 Homepage = "https://github.com/taka5986/xpulse"

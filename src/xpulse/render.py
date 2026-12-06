@@ -48,6 +48,8 @@ def render_markdown(report: dict) -> str:
     if report.get("demo"):
         lines.append("- Data: synthetic demo. These posts are not from an X account.")
     lines.extend(["", "## Summary", ""])
+    lines.append(_age_note(report))
+    lines.append("")
     lines.append("| Metric | This period | Previous | Change |")
     lines.append("| --- | ---: | ---: | ---: |")
     lines.append(
@@ -55,18 +57,26 @@ def render_markdown(report: dict) -> str:
     )
     lines.append(
         _md_row(
-            "Impressions",
-            _fmt_num(summary["impressions"]),
-            _fmt_num(previous["impressions"]),
-            _fmt_lift(deltas["impressions_pct"]),
+            "Posts under 48h at window end",
+            summary.get("immature_posts", 0),
+            previous.get("immature_posts", 0),
+            "",
         )
     )
     lines.append(
         _md_row(
-            "Engagement rate",
-            _fmt_rate(summary["engagement_rate"]),
-            _fmt_rate(previous["engagement_rate"]),
-            _fmt_points(deltas["engagement_rate_points"]),
+            "Impressions (48h+)",
+            _fmt_num(summary.get("mature_impressions")),
+            _fmt_num(previous.get("mature_impressions")),
+            _fmt_lift(deltas.get("mature_impressions_pct")),
+        )
+    )
+    lines.append(
+        _md_row(
+            "Engagement rate (48h+)",
+            _fmt_rate(summary.get("mature_engagement_rate")),
+            _fmt_rate(previous.get("mature_engagement_rate")),
+            _fmt_points(deltas.get("mature_engagement_rate_points")),
         )
     )
     lines.append(
@@ -249,6 +259,7 @@ def render_html(report: dict) -> str:
         banner,
         "</header>",
         _kpi_row(report),
+        f'<p class="muted">{html.escape(_age_note(report))}</p>',
         '<section id="recommendations"><h2>What to do next</h2>' + recommendations + "</section>",
         '<section id="timing"><h2>Posting times</h2>',
         '<p class="muted">Original posts only. Replies are excluded because their reach depends on the post you answered.</p>',
@@ -348,6 +359,11 @@ def terminal_summary(report: dict) -> str:
         f"Posts {summary['posts']} · impressions {_fmt_num(summary['impressions'])} · "
         f"ER {_fmt_rate(summary['engagement_rate'])} · followers {_fmt_signed_int(summary['follower_change'])}"
     )
+    lines.append(_age_note(report))
+    lines.append(
+        f"48h+ impressions {_fmt_num(summary.get('mature_impressions'))} "
+        f"({_fmt_lift(report['deltas'].get('mature_impressions_pct'))} vs the previous window's 48h+ posts)"
+    )
     for item in report["recommendations"][:3]:
         lines.append(f"{item['kind']}: {item['title']}")
     return "\n".join(lines)
@@ -365,16 +381,22 @@ def render_comparison(comparison: dict) -> str:
             _fmt_signed_int(deltas["posts"]),
         ],
         [
-            "Impressions",
-            _fmt_num(current["summary"]["impressions"]),
-            _fmt_num(baseline["summary"]["impressions"]),
-            _fmt_lift(deltas["impressions_pct"]),
+            "Posts under 48h at window end",
+            current["summary"].get("immature_posts", 0),
+            baseline["summary"].get("immature_posts", 0),
+            "",
         ],
         [
-            "Engagement rate",
-            _fmt_rate(current["summary"]["engagement_rate"]),
-            _fmt_rate(baseline["summary"]["engagement_rate"]),
-            _fmt_points(deltas["engagement_rate_points"]),
+            "Impressions (48h+)",
+            _fmt_num(current["summary"].get("mature_impressions")),
+            _fmt_num(baseline["summary"].get("mature_impressions")),
+            _fmt_lift(deltas.get("mature_impressions_pct")),
+        ],
+        [
+            "Engagement rate (48h+)",
+            _fmt_rate(current["summary"].get("mature_engagement_rate")),
+            _fmt_rate(baseline["summary"].get("mature_engagement_rate")),
+            _fmt_points(deltas.get("mature_engagement_rate_points")),
         ],
         [
             "Median imp / 1k followers",
@@ -401,10 +423,16 @@ def render_comparison(comparison: dict) -> str:
             "",
         ],
     ]
+    immature = current["summary"].get("immature_posts") or 0
+    posts = current["summary"].get("posts") or 0
     lines = [
         f"Compare ({comparison['timezone']})",
         f"Current: {current['label']} ({current['start_local']} → {current['end_local']})",
         f"Baseline: {baseline['label']} ({baseline['start_local']} → {baseline['end_local']})",
+        (
+            f"{immature} of {posts} posts in the current window are still under 48 hours old. "
+            "Impressions and engagement rate compare posts that were at least 48 hours old in each window."
+        ),
         "",
         _text_table(["Metric", "Current", "Baseline", "Change"], rows),
     ]
@@ -609,6 +637,19 @@ def _text_table(headers: list[str], rows: list[list]) -> str:
     return "\n".join(lines)
 
 
+def _age_note(report: dict) -> str:
+    summary = report.get("summary") or {}
+    posts = summary.get("posts") or 0
+    immature = summary.get("immature_posts") or 0
+    if posts and immature:
+        return (
+            f"{immature} of {posts} posts are still under 48 hours old. "
+            f"Impressions including those posts: {_fmt_num(summary.get('impressions'))}. "
+            "The impressions and engagement-rate change compare posts that were at least 48 hours old in each window."
+        )
+    return "The impressions and engagement-rate change compare posts that were at least 48 hours old in each window."
+
+
 def _cell(value) -> str:
     return "—" if value is None else str(value)
 
@@ -622,14 +663,15 @@ def _kpi_row(report: dict) -> str:
             _fmt_signed_int(report["deltas"]["posts"]) + " vs previous",
         ),
         (
-            "Impressions",
-            _fmt_num(summary["impressions"]),
-            _fmt_lift(report["deltas"]["impressions_pct"]) + " vs previous",
+            "Impressions (48h+)",
+            _fmt_num(summary.get("mature_impressions")),
+            _fmt_lift(report["deltas"].get("mature_impressions_pct")) + " vs previous 48h+",
         ),
         (
-            "Engagement rate",
-            _fmt_rate(summary["engagement_rate"]),
-            _fmt_points(report["deltas"]["engagement_rate_points"]) + " vs previous",
+            "Engagement rate (48h+)",
+            _fmt_rate(summary.get("mature_engagement_rate")),
+            _fmt_points(report["deltas"].get("mature_engagement_rate_points"))
+            + " vs previous 48h+",
         ),
         ("Followers", _fmt_signed_int(summary["follower_change"]), "change during this period"),
     ]

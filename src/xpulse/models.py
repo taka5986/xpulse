@@ -76,6 +76,8 @@ class Post:
     # "date" means the source had no clock time (X's analytics export).
     time_precision: str = "datetime"
     new_follows: int | None = None
+    # YYYY-MM-DD for a CSV row that had no clock time. Independent of timezone.
+    calendar_date: str | None = None
     metrics: Metric | None = None
     history: list[Metric] = field(default_factory=list)
     labels: list[str] = field(default_factory=list)

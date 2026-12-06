@@ -7,6 +7,7 @@ environment and is never written into the report.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from urllib.parse import urlparse
@@ -14,6 +15,7 @@ from urllib.parse import urlparse
 import httpx
 
 from xpulse.redact import redact
+from xpulse.timeutil import to_utc_iso
 
 SYSTEM = (
     "You help a creator read their own analytics. Use only the numbers and post "
@@ -22,6 +24,12 @@ SYSTEM = (
     "follow-for-follow, automated likes, or anything that manipulates the platform. "
     "Return a single JSON object with keys topics, patterns, and experiments."
 )
+LABEL_SYSTEM = (
+    "Label each post with a short topic of at most six words, using only that post's text. "
+    'Return a single JSON object {"labels": [{"id": "...", "label": "..."}]}. '
+    "Do not invent metrics. Do not recommend engagement manipulation."
+)
+LABEL_BATCH = 20
 
 
 def llm_settings() -> dict | None:
@@ -43,9 +51,17 @@ def llm_settings() -> dict | None:
 
 
 def enrich_report(
-    report: dict, *, transport: httpx.BaseTransport | None = None, timeout: float = 45
+    report: dict,
+    *,
+    posts=None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = 45,
 ) -> dict:
-    """Return a JSON-serializable LLM block. Never raises for a model failure."""
+    """Return a JSON-serializable LLM block. Never raises for a model failure.
+
+    ``posts`` are labeled one batch at a time. Nothing is sent unless this
+    function is called, which only happens for ``--llm``.
+    """
     settings = llm_settings()
     if settings is None:
         return {
@@ -53,21 +69,92 @@ def enrich_report(
             "patterns": [],
             "experiments": [],
             "topics": [],
+            "post_labels": [],
         }
-    payload = _payload(report)
-    url = settings["base_url"] + "/chat/completions"
+    label_posts = _posts_to_label(report, posts)
+    batches = math.ceil(len(label_posts) / LABEL_BATCH) if label_posts else 0
+    requests = 1 + batches
     host = urlparse(settings["base_url"]).netloc or settings["base_url"]
     print(
-        f"Sending a summary to {host} model {settings['model']} "
+        f"Sending a summary and {len(label_posts)} post label(s) in {batches} batch(es) "
+        f"({requests} request(s)) to {host} model {settings['model']} "
         f"(key from {settings['key_source']}). Post text is included.",
         file=sys.stderr,
     )
+    parsed = _complete(settings, SYSTEM, _payload(report), transport=transport, timeout=timeout)
+    if isinstance(parsed, str):
+        return _failed(settings["model"], parsed)
+    topics = _topics(parsed.get("topics"))[:8]
+    _apply_topic_labels(report, topics)
+    post_labels, label_error = _label_batches(
+        settings, label_posts, transport=transport, timeout=timeout
+    )
+    _apply_post_labels(report, post_labels)
+    return {
+        "model": settings["model"],
+        "error": None,
+        "patterns": _strings(parsed.get("patterns"))[:6],
+        "experiments": _strings(parsed.get("experiments"))[:4],
+        "topics": topics,
+        "post_labels": post_labels,
+        "labeled_posts": len(post_labels),
+        "requests": requests,
+        "label_error": label_error,
+    }
+
+
+def _posts_to_label(report: dict, posts) -> list[dict]:
+    if not posts:
+        return []
+    start = (report.get("period") or {}).get("start")
+    end = (report.get("period") or {}).get("end")
+    chosen = []
+    seen: set[str] = set()
+    for post in posts:
+        if start and end:
+            stamp = to_utc_iso(post.created_at)
+            if not (start <= stamp < end):
+                continue
+        text = (getattr(post, "display_text", None) or getattr(post, "text", "") or "").strip()
+        post_id = str(getattr(post, "id", "") or "")
+        if not text or not post_id or post_id in seen:
+            continue
+        seen.add(post_id)
+        chosen.append({"id": post_id, "text": text[:400]})
+    return chosen
+
+
+def _label_batches(settings: dict, posts: list[dict], *, transport, timeout: float):
+    labeled: list[dict] = []
+    error = None
+    for offset in range(0, len(posts), LABEL_BATCH):
+        batch = posts[offset : offset + LABEL_BATCH]
+        payload = json.dumps({"posts": batch}, ensure_ascii=False)
+        parsed = _complete(settings, LABEL_SYSTEM, payload, transport=transport, timeout=timeout)
+        if isinstance(parsed, str):
+            error = parsed
+            break
+        labeled.extend(_post_label_rows(parsed.get("labels")))
+    return labeled, error
+
+
+def _apply_post_labels(report: dict, labels: list[dict]) -> None:
+    by_id = {row["id"]: row["label"] for row in labels}
+    for bucket in ("top_posts", "outliers"):
+        for row in report.get(bucket) or []:
+            label = by_id.get(str(row.get("id") or ""))
+            if label:
+                row["llm_label"] = label
+
+
+def _complete(settings: dict, system: str, user: str, *, transport, timeout: float):
+    url = settings["base_url"] + "/chat/completions"
     body = {
         "model": settings["model"],
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": payload},
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
         ],
     }
     headers = {"Authorization": f"Bearer {settings['api_key']}", "Content-Type": "application/json"}
@@ -75,35 +162,35 @@ def enrich_report(
         with httpx.Client(transport=transport, timeout=timeout, follow_redirects=False) as client:
             response = client.post(url, json=body, headers=headers)
     except httpx.HTTPError as exc:
-        return _failed(
-            settings["model"], f"The language model request failed ({type(exc).__name__})."
-        )
+        return f"The language model request failed ({type(exc).__name__})."
     if response.status_code >= 400:
-        return _failed(
-            settings["model"], f"The language model returned HTTP {response.status_code}."
-        )
+        return f"The language model returned HTTP {response.status_code}."
     try:
         data = response.json()
         content = data["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError):
-        return _failed(settings["model"], "The language model response was not usable JSON.")
+        return "The language model response was not usable JSON."
     parsed = _parse_content(content)
     if parsed is None:
-        return _failed(
-            settings["model"], "The language model did not return the expected JSON object."
-        )
-    topics = _topics(parsed.get("topics"))[:8]
-    _apply_labels(report, topics)
-    return {
-        "model": settings["model"],
-        "error": None,
-        "patterns": _strings(parsed.get("patterns"))[:6],
-        "experiments": _strings(parsed.get("experiments"))[:4],
-        "topics": topics,
-    }
+        return "The language model did not return the expected JSON object."
+    return parsed
 
 
-def _apply_labels(report: dict, labels: list[dict]) -> None:
+def _post_label_rows(value) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    rows = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        post_id = redact(str(item.get("id") or "")).strip()
+        label = redact(str(item.get("label") or "")).strip()
+        if post_id and label:
+            rows.append({"id": post_id, "label": label})
+    return rows
+
+
+def _apply_topic_labels(report: dict, labels: list[dict]) -> None:
     """Stamp model labels onto topic rows and top posts that share a keyword."""
     for label in labels:
         names = {word.casefold() for word in label.get("keywords") or [] if word}
@@ -202,4 +289,14 @@ def _topics(value) -> list[dict]:
 
 
 def _failed(model: str, message: str) -> dict:
-    return {"model": model, "error": message, "patterns": [], "experiments": [], "topics": []}
+    return {
+        "model": model,
+        "error": message,
+        "patterns": [],
+        "experiments": [],
+        "topics": [],
+        "post_labels": [],
+        "labeled_posts": 0,
+        "requests": 0,
+        "label_error": None,
+    }
