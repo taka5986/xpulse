@@ -219,26 +219,39 @@ def _payload(report: dict) -> str:
         "recommendations": report.get("recommendations"),
         "best_times": report.get("best_times"),
         "formats": [
-            {"format": row["format"], "posts": row["posts"], "lift": row["lift"]}
+            {
+                "format": row.get("format"),
+                "posts": row.get("posts"),
+                "lift": row.get("lift"),
+            }
             for row in report.get("formats") or []
-            if row.get("posts")
+            if isinstance(row, dict) and row.get("posts")
         ],
         "topics": [
-            {"kind": row["kind"], "name": row["name"], "posts": row["posts"], "lift": row["lift"]}
+            {
+                "kind": row.get("kind"),
+                "name": row.get("name"),
+                "posts": row.get("posts"),
+                "lift": row.get("lift"),
+            }
             for row in (report.get("topics") or [])[:12]
+            if isinstance(row, dict)
         ],
         "top_posts": [
             {
-                "time": row["local_time"],
-                "text": row["text"],
-                "labels": row["labels"],
-                "impressions": row["impressions"],
-                "engagement_rate": row["engagement_rate"],
-                "imp_per_1k": row["imp_per_1k"],
+                "time": row.get("local_time"),
+                "text": row.get("text"),
+                "labels": row.get("labels") or [],
+                "impressions": row.get("impressions"),
+                "engagement_rate": row.get("engagement_rate"),
+                "imp_per_1k": row.get("imp_per_1k"),
             }
             for row in (report.get("top_posts") or [])[:8]
+            if isinstance(row, dict)
         ],
-        "shared_traits": (report.get("shared_traits") or {}).get("text"),
+        "shared_traits": (report.get("shared_traits") or {}).get("text")
+        if isinstance(report.get("shared_traits"), dict)
+        else None,
     }
     return (
         "Summarize what worked for this creator. topics: 4 to 8 labels with keywords and a one-sentence summary. "

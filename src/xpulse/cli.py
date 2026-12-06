@@ -11,7 +11,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from xpulse import __version__
-from xpulse.analyze import build_comparison, build_report, prepare_posts, rank_posts
+from xpulse.analyze import (
+    build_comparison,
+    build_report,
+    posts_in_window,
+    prepare_posts,
+    rank_posts,
+)
 from xpulse.auth import (
     SCOPES,
     assert_loopback,
@@ -46,7 +52,7 @@ from xpulse.scheduling import cron_text
 from xpulse.secrets import SecretStore
 from xpulse.store import Store
 from xpulse.sync import sync_account
-from xpulse.timeutil import ensure_aware, load_timezone, parse_period
+from xpulse.timeutil import load_timezone, parse_period
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -472,13 +478,7 @@ def cmd_top(args: argparse.Namespace) -> int:
         prepare_posts(posts, snapshots, tz)
         end = datetime.now(timezone.utc)
         start = end - timedelta(days=args.days)
-        window = [
-            post
-            for post in posts
-            if start <= ensure_aware(post.created_at) < end
-            and not post.is_retweet
-            and "retweet" not in post.labels
-        ]
+        window = posts_in_window(posts, start, end, tz)
         rows = rank_posts(window, metric=args.metric, limit=args.limit, tz=tz)
     if args.json:
         print(render_json(rows))

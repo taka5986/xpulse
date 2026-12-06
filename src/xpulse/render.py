@@ -81,7 +81,7 @@ def render_markdown(report: dict) -> str:
     )
     lines.append(
         _md_row(
-            "Median impressions / 1k followers",
+            "Median impressions / 1k (48h+)",
             _fmt_num(summary["median_imp_per_1k"]),
             _fmt_num(previous["median_imp_per_1k"]),
             _fmt_lift(deltas["median_imp_per_1k_pct"]),
@@ -399,7 +399,7 @@ def render_comparison(comparison: dict) -> str:
             _fmt_points(deltas.get("mature_engagement_rate_points")),
         ],
         [
-            "Median imp / 1k followers",
+            "Median imp / 1k (48h+)",
             _fmt_num(current["summary"]["median_imp_per_1k"]),
             _fmt_num(baseline["summary"]["median_imp_per_1k"]),
             _fmt_lift(deltas["median_imp_per_1k_pct"]),

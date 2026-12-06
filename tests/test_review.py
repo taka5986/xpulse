@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from xpulse import sync as sync_module
-from xpulse.analyze import build_comparison, build_report, extend_follower_history
+from xpulse.analyze import build_comparison, build_report, extend_follower_history, posts_in_window
 from xpulse.cli import _session, main
 from xpulse.client import USER_FIELDS, XClient, query_errors, user_query
 from xpulse.config import timezone_choice
@@ -729,6 +729,134 @@ def test_llm_labels_each_post_and_prints_the_request_count(monkeypatch, capsys):
     assert "900000000000000099" not in labeled
     assert len(labeled) == 21
     assert report["top_posts"][0]["llm_label"] == "Weekly notes"
+
+
+def test_median_per_1k_uses_posts_at_least_48_hours_old():
+    user = "csv-user"
+    moment = datetime(2026, 6, 15, 12, tzinfo=UTC)
+    mature = Post(
+        id="mature",
+        user_id=user,
+        text="settled post",
+        created_at=moment - timedelta(days=5),
+        metrics=Metric(captured_at=moment, impressions=1000, likes=10, source="api"),
+    )
+    fresh = Post(
+        id="fresh",
+        user_id=user,
+        text="still accumulating",
+        created_at=moment - timedelta(hours=1),
+        metrics=Metric(captured_at=moment, impressions=100, likes=1, source="api"),
+    )
+    report = build_report(
+        account=Account(user_id=user, username="csv_creator"),
+        posts=[mature, fresh],
+        snapshots=[FollowerSnapshot(user, moment - timedelta(days=30), 1000, source="api")],
+        tz=UTC,
+        now=moment,
+        days=7,
+        evidence_days=30,
+        min_posts=1,
+    )
+    assert mature.imp_per_1k == pytest.approx(1000)
+    assert fresh.imp_per_1k == pytest.approx(100)
+    assert report["summary"]["median_imp_per_1k"] == pytest.approx(1000)
+    assert "Median impressions / 1k (48h+)" in render_markdown(report)
+
+
+def test_top_selects_date_only_posts_by_calendar_day(tmp_path, monkeypatch, capsys):
+    user = "csv-user"
+    store = Store(tmp_path / "top.sqlite3")
+    store.upsert_account(Account(user_id=user, username="csv_creator"), updated_at=NOW)
+    # Before the UTC window, but the calendar day overlaps the New York window.
+    store.upsert_post(
+        Post(
+            id="900000000000000401",
+            user_id=user,
+            text="kept by calendar day",
+            created_at=datetime(2025, 12, 2, 16, tzinfo=UTC),
+            time_precision="date",
+            calendar_date="2025-12-03",
+            metrics=Metric(
+                captured_at=datetime(2025, 12, 3, tzinfo=UTC), impressions=40, likes=1, source="csv"
+            ),
+        )
+    )
+    # Inside the UTC window, but the calendar day does not overlap it.
+    store.upsert_post(
+        Post(
+            id="900000000000000402",
+            user_id=user,
+            text="left out by calendar day",
+            created_at=datetime(2025, 12, 3, 12, tzinfo=UTC),
+            time_precision="date",
+            calendar_date="2025-12-01",
+            metrics=Metric(
+                captured_at=datetime(2025, 12, 3, tzinfo=UTC),
+                impressions=999,
+                likes=1,
+                source="csv",
+            ),
+        )
+    )
+    store.close()
+    end = datetime(2025, 12, 4, 2, tzinfo=UTC)
+    start = end - timedelta(days=1)
+    loaded = Store(tmp_path / "top.sqlite3")
+    chosen = posts_in_window(loaded.load_posts(user), start, end, ZoneInfo("America/New_York"))
+    loaded.close()
+    assert [post.id for post in chosen] == ["900000000000000401"]
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return end
+
+    monkeypatch.setattr("xpulse.cli.datetime", Frozen)
+    assert (
+        main(
+            [
+                "top",
+                "--db",
+                str(tmp_path / "top.sqlite3"),
+                "--user-id",
+                user,
+                "--tz",
+                "America/New_York",
+                "--days",
+                "1",
+            ]
+        )
+        == 0
+    )
+    printed = capsys.readouterr().out
+    assert "kept by calendar day" in printed
+    assert "left out by calendar day" not in printed
+    assert "2025-12-03" in printed
+
+
+def test_llm_payload_tolerates_topic_rows_without_counts(monkeypatch):
+    monkeypatch.setenv("XPULSE_LLM_API_KEY", "llm-key-fixture")
+    monkeypatch.setenv("XPULSE_LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("XPULSE_LLM_MODEL", "fixture-model")
+    report = {"topics": [{"name": "notes"}], "top_posts": [{"text": "hello"}]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        brief = body["messages"][1]["content"]
+        assert '"name": "notes"' in brief
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": '{"topics":[],"patterns":["ok"],"experiments":[]}'}}
+                ]
+            },
+        )
+
+    enriched = enrich_report(report, transport=httpx.MockTransport(handler))
+    assert enriched["error"] is None
+    assert enriched["patterns"] == ["ok"]
 
 
 def _user() -> dict:

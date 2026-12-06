@@ -155,11 +155,14 @@ def build_report(
     summary["mature_engagements"] = fair_now["engagements"]
     summary["mature_engagement_rate"] = fair_now["engagement_rate"]
     summary["date_only_posts"] = sum(1 for post in period_posts if post.time_precision == "date")
+    # The per-1k median uses the same 48h+ windows as the headline change.
+    summary["median_imp_per_1k"] = fair_now["median_imp_per_1k"]
     previous["immature_posts"] = max(0, len(previous_posts) - len(previous_fair))
     previous["mature_posts"] = fair_prev["posts"]
     previous["mature_impressions"] = fair_prev["impressions"]
     previous["mature_engagements"] = fair_prev["engagements"]
     previous["mature_engagement_rate"] = fair_prev["engagement_rate"]
+    previous["median_imp_per_1k"] = fair_prev["median_imp_per_1k"]
     cells = _heatmap(timed, basis)
     overall = median([_score(post, basis) for post in timed])
     for cell in cells:
@@ -319,6 +322,7 @@ def build_comparison(
             else None
         )
         summary["immature_posts"] = sum(1 for post in chosen if post.immature)
+        summary["median_imp_per_1k"] = median([post.imp_per_1k for post in mature])
         formats = _group_table(
             mature or chosen, basis, lambda post: post.labels, FORMAT_LABELS, "format"
         )
@@ -410,6 +414,18 @@ def _between(
         if start <= ensure_aware(post.created_at) < end:
             chosen.append(post)
     return chosen
+
+
+def posts_in_window(posts: list[Post], start: datetime, end: datetime, tz: ZoneInfo) -> list[Post]:
+    """Posts in [start, end), excluding reposts.
+
+    Date-only rows use their calendar day in ``tz``, the same rule as reports.
+    """
+    return [
+        post
+        for post in _between(posts, start, end, tz)
+        if not post.is_retweet and "retweet" not in post.labels
+    ]
 
 
 def _followers_asof(snapshots: list[FollowerSnapshot], moment: datetime) -> tuple[int | None, bool]:
